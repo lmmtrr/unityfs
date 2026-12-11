@@ -630,31 +630,102 @@ struct ExtractedFiles {
 }
 
 impl ExtractedFiles {
-    fn write(&mut self, dir: &Path, name: &str, data: &[u8]) -> bool {
+    fn write(&mut self, dir: &Path, name: &str, data: &[u8]) -> Option<PathBuf> {
         let mut dest = dir.join(name);
         let mut counter = 2;
         while !self.claimed.insert(dest.to_string_lossy().to_lowercase()) {
             if fs::read(&dest).is_ok_and(|existing| existing == data) {
-                return true;
+                return Some(dest);
             }
             dest = dir.join(common::numbered_name(name, counter));
             counter += 1;
         }
-        let written = fs::write(&dest, data).is_ok();
-        if written {
-            self.files.push(dest);
-        }
-        written
+        fs::write(&dest, data).ok()?;
+        self.files.push(dest.clone());
+        Some(dest)
     }
 }
 
 const EXTRACTED_CLASSES: [i32; 5] = [28, 49, 114, 329, 152];
+
+type ObjectKey = (String, i64);
+
+const SPINE_BLEND_MODES: [(&str, &str); 3] = [("additiveMaterials", "additive"), ("multiplyMaterials", "multiply"), ("screenMaterials", "screen")];
+
+struct SpineBlendTextures {
+    skeleton: ObjectKey,
+    pages: Vec<(&'static str, String, ObjectKey)>,
+}
+
+fn resolve_key(asset_manager: &AssetManager, asset_name: &str, pptr: &UnityValue) -> Option<(String, ObjectKey)> {
+    let UnityValue::PPtr { file_id, path_id } = pptr else { return None };
+    let (file, obj) = asset_manager.resolve_pptr(asset_name, *file_id, *path_id)?;
+    Some((file.to_string(), (file.to_string(), obj.path_id)))
+}
+
+fn material_main_texture(asset_manager: &AssetManager, asset_name: &str, material: &UnityValue) -> Option<ObjectKey> {
+    let (material_file, (_, material_id)) = resolve_key(asset_manager, asset_name, material)?;
+    let material = asset_manager.read_object_value(&material_file, 0, material_id).ok()?;
+    let Some(UnityValue::Array(tex_envs)) = material.get("m_SavedProperties").and_then(|p| p.get("m_TexEnvs")) else { return None };
+    let texture = tex_envs.iter().find_map(|entry| {
+        let (key, env) = match entry {
+            UnityValue::Map(m) => (m.get("first")?, m.get("second")?),
+            UnityValue::Array(a) if a.len() == 2 => (&a[0], &a[1]),
+            _ => return None,
+        };
+        (key.as_str().or_else(|| key.get("name")?.as_str()) == Some("_MainTex")).then_some(env.get("m_Texture")?)
+    })?;
+    resolve_key(asset_manager, &material_file, texture).map(|(_, key)| key)
+}
+
+fn spine_page_textures(value: &UnityValue, asset_manager: &AssetManager, asset_name: &str) -> Vec<ObjectKey> {
+    let (Some(_), Some(UnityValue::Array(materials))) = (value.get("atlasFile"), value.get("materials")) else { return Vec::new() };
+    materials.iter().filter_map(|material| material_main_texture(asset_manager, asset_name, material)).collect()
+}
+
+fn spine_blend_textures(value: &UnityValue, asset_manager: &AssetManager, asset_name: &str) -> Option<SpineBlendTextures> {
+    let blend = value.get("blendModeMaterials")?;
+    let (_, skeleton) = resolve_key(asset_manager, asset_name, value.get("skeletonJSON")?)?;
+    let pages: Vec<_> = SPINE_BLEND_MODES
+        .iter()
+        .flat_map(|(field, mode)| match blend.get(field) {
+            Some(UnityValue::Array(entries)) => entries.iter().map(move |entry| (*mode, entry)).collect(),
+            _ => Vec::new(),
+        })
+        .filter_map(|(mode, entry)| {
+            let page = entry.get("pageName")?.as_str().filter(|p| !p.is_empty())?.to_string();
+            Some((mode, page, material_main_texture(asset_manager, asset_name, entry.get("material")?)?))
+        })
+        .collect();
+    (!pages.is_empty()).then_some(SpineBlendTextures { skeleton, pages })
+}
+
+fn spine_blend_json(spec: &SpineBlendTextures, written: &HashMap<ObjectKey, PathBuf>) -> Option<(String, Vec<u8>)> {
+    let skeleton = written.get(&spec.skeleton)?.file_stem()?.to_string_lossy().to_string();
+    let mut modes = serde_json::Map::new();
+    for (mode, page, texture) in &spec.pages {
+        let Some(file) = written.get(texture).and_then(|p| p.file_name()).map(|f| f.to_string_lossy().to_string()) else { continue };
+        if file.eq_ignore_ascii_case(page) {
+            continue;
+        }
+        let pages = modes.entry(mode.to_string()).or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        pages.as_object_mut()?.insert(page.clone(), serde_json::Value::String(file));
+    }
+    if modes.is_empty() {
+        return None;
+    }
+    Some((format!("{}.blendtex", skeleton), serde_json::to_vec_pretty(&modes).ok()?))
+}
 
 fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, on_progress: &mut dyn FnMut(usize, usize)) -> Result<Vec<PathBuf>, String> {
     let mut extracted = ExtractedFiles::default();
     let mut pose_parts = Vec::new();
     let mut moc_stem = None;
     let mut clips = Vec::new();
+    let mut textures = Vec::new();
+    let mut page_textures = HashSet::new();
+    let mut blend_specs = Vec::new();
+    let mut written = HashMap::new();
     let total = asset_manager
         .files
         .values()
@@ -670,6 +741,10 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, on_progr
                 continue;
             }
             if !EXTRACTED_CLASSES.contains(&class_id) {
+                continue;
+            }
+            if class_id == 28 {
+                textures.push((asset_name.as_str(), sf, obj.path_id));
                 continue;
             }
             on_progress(done, total);
@@ -689,6 +764,10 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, on_progr
             if class_id == 114 && common::resolve_class_name(&value, &asset_manager, asset_name).as_deref() == Some("CubismPosePart") {
                 pose_parts.extend(common::pose_part(&value, &asset_manager, asset_name));
                 continue;
+            }
+            if class_id == 114 {
+                page_textures.extend(spine_page_textures(&value, &asset_manager, asset_name));
+                blend_specs.extend(spine_blend_textures(&value, &asset_manager, asset_name));
             }
             if class_id == 49 || class_id == 114 {
                 let content = if class_id == 49 {
@@ -712,31 +791,11 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, on_progr
                 if let Some((data, kind)) = content {
                     let final_name = common::content_filename(&sanitized_base, &data, kind);
                     let final_data = common::finalize_content(&final_name, data);
-                    if extracted.write(out_dir, &final_name, &final_data) && final_name.ends_with(".moc3") {
+                    let Some(dest) = extracted.write(out_dir, &final_name, &final_data) else { continue };
+                    if final_name.ends_with(".moc3") {
                         moc_stem = Some(common::moc_stem(&sanitized_base));
                     }
-                }
-            } else if class_id == 28 {
-                let width = match value.get("m_Width") {
-                    Some(v) => i32::try_from_unity_value(v).unwrap_or(0) as usize,
-                    _ => 0,
-                };
-                let height = match value.get("m_Height") {
-                    Some(v) => i32::try_from_unity_value(v).unwrap_or(0) as usize,
-                    _ => 0,
-                };
-                if width == 0 || height == 0 {
-                    continue;
-                }
-                let image_data = common::texture_image(&value, &asset_manager);
-                if image_data.is_empty() {
-                    continue;
-                }
-                let decompressed = decompress_unity_texture(&value, &image_data, &sf.unity_version, sf.target_platform, true);
-                if let (Some(rgba_data), Some(final_name)) = (decompressed, texture_file_name(&name)) {
-                    if let Ok(png) = encode_png(&rgba_data, width as u32, height as u32) {
-                        extracted.write(out_dir, &final_name, &png);
-                    }
+                    written.insert((asset_name.clone(), obj.path_id), dest);
                 }
             } else if class_id == 329 || class_id == 152 {
                 let video_data = crate::classes::videoclip::video_bytes(&value, &asset_manager);
@@ -750,6 +809,32 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, on_progr
                     extracted.write(out_dir, &final_name, &video_data);
                 }
             }
+        }
+    }
+    textures.sort_by_key(|(asset_name, _, path_id)| !page_textures.contains(&(asset_name.to_string(), *path_id)));
+    for (asset_name, sf, path_id) in textures {
+        on_progress(done, total);
+        done += 1;
+        let Ok(value) = asset_manager.read_object_value(asset_name, 0, path_id) else { continue };
+        let Some(final_name) = value.get("m_Name").and_then(|n| n.as_str()).and_then(texture_file_name) else { continue };
+        let dimension = |key: &str| value.get(key).map_or(0, |v| i32::try_from_unity_value(v).unwrap_or(0) as usize);
+        let (width, height) = (dimension("m_Width"), dimension("m_Height"));
+        if width == 0 || height == 0 {
+            continue;
+        }
+        let image_data = common::texture_image(&value, &asset_manager);
+        if image_data.is_empty() {
+            continue;
+        }
+        if let Some(rgba_data) = decompress_unity_texture(&value, &image_data, &sf.unity_version, sf.target_platform, true) {
+            if let Ok(png) = encode_png(&rgba_data, width as u32, height as u32) {
+                written.extend(extracted.write(out_dir, &final_name, &png).map(|dest| ((asset_name.to_string(), path_id), dest)));
+            }
+        }
+    }
+    for spec in &blend_specs {
+        if let Some((name, json)) = spine_blend_json(spec, &written) {
+            extracted.write(out_dir, &name, &json);
         }
     }
     if moc_stem.is_some() {
