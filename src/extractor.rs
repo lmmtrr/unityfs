@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use crate::assets::AssetManager;
@@ -652,9 +652,14 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path) -> Resul
     let mut extracted = ExtractedFiles::default();
     let mut pose_parts = Vec::new();
     let mut moc_stem = None;
+    let mut clips = Vec::new();
     for (asset_name, sf) in &asset_manager.files {
         for obj in &sf.objects {
             let class_id = obj.class_id;
+            if class_id == 74 {
+                clips.push((asset_name.as_str(), obj.path_id));
+                continue;
+            }
             if class_id != 28 && class_id != 49 && class_id != 114 && class_id != 329 && class_id != 152 {
                 continue;
             }
@@ -733,6 +738,21 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path) -> Resul
                     };
                     extracted.write(out_dir, &final_name, &video_data);
                 }
+            }
+        }
+    }
+    if moc_stem.is_some() {
+        let mut targets = HashMap::new();
+        for (asset_name, path_id) in clips {
+            let Ok(clip) = asset_manager.read_object_value(asset_name, 0, path_id) else { continue };
+            let Some(name) = clip.get("m_Name").and_then(|n| n.as_str()).map(sanitized_base_name).filter(|n| !n.is_empty()) else { continue };
+            let file_name = format!("{}.motion3.json", name);
+            if extracted.claimed.contains(&out_dir.join(&file_name).to_string_lossy().to_lowercase()) {
+                continue;
+            }
+            let names = targets.entry(asset_name).or_insert_with(|| crate::cubism_clip::target_names(&asset_manager, asset_name));
+            if let Some(json) = crate::cubism_clip::motion3_json(&clip, names, &asset_manager, asset_name) {
+                extracted.write(out_dir, &file_name, &json);
             }
         }
     }

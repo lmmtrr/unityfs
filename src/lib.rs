@@ -14,6 +14,7 @@ pub mod assets;
 pub mod extractor;
 pub mod export;
 mod export_common;
+mod cubism_clip;
 pub mod metadata;
 pub mod fsb5;
 pub mod unitycn;
