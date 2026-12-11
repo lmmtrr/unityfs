@@ -648,11 +648,20 @@ impl ExtractedFiles {
     }
 }
 
-fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path) -> Result<Vec<PathBuf>, String> {
+const EXTRACTED_CLASSES: [i32; 5] = [28, 49, 114, 329, 152];
+
+fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, on_progress: &mut dyn FnMut(usize, usize)) -> Result<Vec<PathBuf>, String> {
     let mut extracted = ExtractedFiles::default();
     let mut pose_parts = Vec::new();
     let mut moc_stem = None;
     let mut clips = Vec::new();
+    let total = asset_manager
+        .files
+        .values()
+        .flat_map(|sf| &sf.objects)
+        .filter(|obj| obj.class_id == 74 || EXTRACTED_CLASSES.contains(&obj.class_id))
+        .count();
+    let mut done = 0;
     for (asset_name, sf) in &asset_manager.files {
         for obj in &sf.objects {
             let class_id = obj.class_id;
@@ -660,9 +669,11 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path) -> Resul
                 clips.push((asset_name.as_str(), obj.path_id));
                 continue;
             }
-            if class_id != 28 && class_id != 49 && class_id != 114 && class_id != 329 && class_id != 152 {
+            if !EXTRACTED_CLASSES.contains(&class_id) {
                 continue;
             }
+            on_progress(done, total);
+            done += 1;
             let value = match asset_manager.read_object_value(asset_name, 0, obj.path_id) {
                 Ok(v) => v,
                 Err(_) => continue,
@@ -744,6 +755,8 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path) -> Resul
     if moc_stem.is_some() {
         let mut targets = HashMap::new();
         for (asset_name, path_id) in clips {
+            on_progress(done, total);
+            done += 1;
             let Ok(clip) = asset_manager.read_object_value(asset_name, 0, path_id) else { continue };
             let Some(name) = clip.get("m_Name").and_then(|n| n.as_str()).map(sanitized_base_name).filter(|n| !n.is_empty()) else { continue };
             let file_name = format!("{}.motion3.json", name);
@@ -756,6 +769,7 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path) -> Resul
             }
         }
     }
+    on_progress(total, total);
     if !pose_parts.is_empty() {
         let name = format!("{}.pose3.json", moc_stem.unwrap_or_else(|| "model".to_string()));
         if let Some(serialized) = common::pose_json(pose_parts) {
@@ -795,13 +809,21 @@ pub fn extract_unity_assets_with_resources<P: AsRef<Path>>(data: &[u8], name: &s
         let resource_name = resource_name.rsplit(['/', '\\']).next().unwrap_or(&resource_name).to_string();
         asset_manager.add_raw_file(resource_name, resource_data);
     }
-    extract_assets_internal(asset_manager, out_dir)
+    extract_assets_internal(asset_manager, out_dir, &mut |_, _| {})
 }
 
 pub fn extract_unity_assets_from_path<P: AsRef<Path>, Q: AsRef<Path>>(bundle_path: P, out_dir: Q) -> Result<Vec<PathBuf>, String> {
+    extract_unity_assets_from_path_with_progress(bundle_path, out_dir, &mut |_, _| {})
+}
+
+pub fn extract_unity_assets_from_path_with_progress<P: AsRef<Path>, Q: AsRef<Path>>(
+    bundle_path: P,
+    out_dir: Q,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> Result<Vec<PathBuf>, String> {
     let out_dir = out_dir.as_ref();
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     let asset_manager = AssetManager::open_path(bundle_path).map_err(|e| format!("Failed to read file: {}", e))?;
-    extract_assets_internal(asset_manager, out_dir)
+    extract_assets_internal(asset_manager, out_dir, on_progress)
 }
 
