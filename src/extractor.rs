@@ -644,6 +644,26 @@ impl ExtractedFiles {
         self.files.push(dest.clone());
         Some(dest)
     }
+    fn reserve(&mut self, dir: &Path, names: &[String]) -> bool {
+        let keys: Vec<String> = names.iter().map(|name| dir.join(name).to_string_lossy().to_lowercase()).collect();
+        if keys.iter().collect::<HashSet<_>>().len() != keys.len() || keys.iter().any(|key| self.claimed.contains(key)) {
+            return false;
+        }
+        self.claimed.extend(keys);
+        true
+    }
+    fn write_reserved(&mut self, dir: &Path, name: &str, data: &[u8]) -> Option<PathBuf> {
+        let dest = dir.join(name);
+        fs::write(&dest, data).ok()?;
+        self.files.push(dest.clone());
+        Some(dest)
+    }
+    fn write_named(&mut self, dir: &Path, reserved: Option<&String>, name: &str, data: &[u8]) -> Option<PathBuf> {
+        match reserved {
+            Some(reserved) => self.write_reserved(dir, reserved, data),
+            None => self.write(dir, name, data),
+        }
+    }
 }
 
 const EXTRACTED_CLASSES: [i32; 5] = [28, 49, 114, 329, 152];
@@ -663,24 +683,157 @@ fn resolve_key(asset_manager: &AssetManager, asset_name: &str, pptr: &UnityValue
     Some((file.to_string(), (file.to_string(), obj.path_id)))
 }
 
-fn material_main_texture(asset_manager: &AssetManager, asset_name: &str, material: &UnityValue) -> Option<ObjectKey> {
-    let (material_file, (_, material_id)) = resolve_key(asset_manager, asset_name, material)?;
-    let material = asset_manager.read_object_value(&material_file, 0, material_id).ok()?;
-    let Some(UnityValue::Array(tex_envs)) = material.get("m_SavedProperties").and_then(|p| p.get("m_TexEnvs")) else { return None };
-    let texture = tex_envs.iter().find_map(|entry| {
-        let (key, env) = match entry {
-            UnityValue::Map(m) => (m.get("first")?, m.get("second")?),
-            UnityValue::Array(a) if a.len() == 2 => (&a[0], &a[1]),
-            _ => return None,
-        };
-        (key.as_str().or_else(|| key.get("name")?.as_str()) == Some("_MainTex")).then_some(env.get("m_Texture")?)
-    })?;
-    resolve_key(asset_manager, &material_file, texture).map(|(_, key)| key)
+fn material_textures(asset_manager: &AssetManager, asset_name: &str, material: &UnityValue) -> Vec<(String, ObjectKey)> {
+    let Some((material_file, (_, material_id))) = resolve_key(asset_manager, asset_name, material) else { return Vec::new() };
+    let Ok(material) = asset_manager.read_object_value(&material_file, 0, material_id) else { return Vec::new() };
+    let Some(UnityValue::Array(tex_envs)) = material.get("m_SavedProperties").and_then(|p| p.get("m_TexEnvs")) else { return Vec::new() };
+    tex_envs
+        .iter()
+        .filter_map(|entry| {
+            let (key, env) = match entry {
+                UnityValue::Map(m) => (m.get("first")?, m.get("second")?),
+                UnityValue::Array(a) if a.len() == 2 => (&a[0], &a[1]),
+                _ => return None,
+            };
+            let property = key.as_str().or_else(|| key.get("name")?.as_str())?.to_string();
+            let (_, texture) = resolve_key(asset_manager, &material_file, env.get("m_Texture")?)?;
+            Some((property, texture))
+        })
+        .collect()
 }
 
-fn spine_page_textures(value: &UnityValue, asset_manager: &AssetManager, asset_name: &str) -> Vec<ObjectKey> {
-    let (Some(_), Some(UnityValue::Array(materials))) = (value.get("atlasFile"), value.get("materials")) else { return Vec::new() };
-    materials.iter().filter_map(|material| material_main_texture(asset_manager, asset_name, material)).collect()
+fn material_main_texture(asset_manager: &AssetManager, asset_name: &str, material: &UnityValue) -> Option<ObjectKey> {
+    material_textures(asset_manager, asset_name, material).into_iter().find_map(|(property, key)| (property == "_MainTex").then_some(key))
+}
+
+struct SpineAtlasSpec {
+    text: ObjectKey,
+    pages: Vec<(ObjectKey, Vec<ObjectKey>)>,
+}
+
+fn spine_atlas_spec(value: &UnityValue, asset_manager: &AssetManager, asset_name: &str) -> Option<SpineAtlasSpec> {
+    let (Some(atlas_file), Some(UnityValue::Array(materials))) = (value.get("atlasFile"), value.get("materials")) else { return None };
+    let (_, text) = resolve_key(asset_manager, asset_name, atlas_file)?;
+    let pages = materials
+        .iter()
+        .filter_map(|material| {
+            let textures = material_textures(asset_manager, asset_name, material);
+            let main = textures.iter().find_map(|(property, key)| (property == "_MainTex").then(|| key.clone()))?;
+            let others = textures.into_iter().map(|(_, key)| key).filter(|key| *key != main).collect();
+            Some((main, others))
+        })
+        .collect();
+    Some(SpineAtlasSpec { text, pages })
+}
+
+fn spine_skeleton_spec(value: &UnityValue, asset_manager: &AssetManager, asset_name: &str) -> Option<(ObjectKey, Vec<ObjectKey>)> {
+    let Some(UnityValue::Array(atlases)) = value.get("atlasAssets") else { return None };
+    let (_, skeleton) = resolve_key(asset_manager, asset_name, value.get("skeletonJSON")?)?;
+    Some((skeleton, atlases.iter().filter_map(|atlas| resolve_key(asset_manager, asset_name, atlas).map(|(_, key)| key)).collect()))
+}
+
+fn texture_name(asset_manager: &AssetManager, key: &ObjectKey) -> Option<String> {
+    let value = asset_manager.read_object_skipping(&key.0, 0, key.1, &["image data"]).ok()?;
+    value.get("m_Name").and_then(|n| n.as_str()).and_then(texture_file_name)
+}
+
+fn spine_numbered_name(name: &str, counter: usize) -> String {
+    if counter < 2 { name.to_string() } else { common::numbered_name(name, counter) }
+}
+
+fn spine_mask_name(page: &str, mask: &str, counter: usize) -> String {
+    let page_stem = page.strip_suffix(".png").unwrap_or(page);
+    match mask.strip_prefix(page_stem) {
+        Some(rest) if counter >= 2 && !rest.is_empty() => format!("{}{}", spine_numbered_name(page_stem, counter), rest),
+        _ => spine_numbered_name(mask, counter),
+    }
+}
+
+fn rename_atlas_pages(text: &str, renames: &HashMap<String, String>) -> String {
+    let mut expect_page = true;
+    text.split_inclusive('\n')
+        .map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                expect_page = true;
+                return line.to_string();
+            }
+            let is_page = std::mem::replace(&mut expect_page, false);
+            match renames.get(trimmed).filter(|_| is_page) {
+                Some(renamed) => line.replacen(trimmed, renamed, 1),
+                None => line.to_string(),
+            }
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct SpineNames {
+    files: HashMap<ObjectKey, String>,
+    atlas_pages: HashMap<ObjectKey, HashMap<String, String>>,
+    skeleton_pages: HashMap<ObjectKey, HashMap<String, String>>,
+}
+
+const MAX_SPINE_COUNTER: usize = 64;
+
+fn reserve_spine_names(
+    asset_manager: &AssetManager,
+    skeletons: &[(ObjectKey, Vec<ObjectKey>)],
+    atlases: &HashMap<ObjectKey, SpineAtlasSpec>,
+    text_names: &HashMap<ObjectKey, String>,
+    extracted: &mut ExtractedFiles,
+    dir: &Path,
+) -> SpineNames {
+    let mut names = SpineNames::default();
+    let mut texture_names = HashMap::new();
+    let mut texture_name_of = |key: &ObjectKey| texture_names.entry(key.clone()).or_insert_with(|| texture_name(asset_manager, key)).clone();
+    for (skeleton, atlas_keys) in skeletons {
+        let mut files: Vec<(ObjectKey, String)> = text_names.get(skeleton).map(|name| (skeleton.clone(), name.clone())).into_iter().collect();
+        let mut pages = Vec::new();
+        let mut masks = Vec::new();
+        for spec in atlas_keys.iter().filter_map(|key| atlases.get(key)) {
+            files.extend(text_names.get(&spec.text).map(|name| (spec.text.clone(), name.clone())));
+            for (main, others) in &spec.pages {
+                let Some(page) = texture_name_of(main) else { continue };
+                for other in others {
+                    masks.extend(texture_name_of(other).map(|mask| (other.clone(), page.clone(), mask)));
+                }
+                pages.push((spec.text.clone(), main.clone(), page));
+            }
+        }
+        let is_new = |key: &ObjectKey| !names.files.contains_key(key);
+        files.retain(|(key, _)| is_new(key));
+        pages.retain(|(_, key, _)| is_new(key));
+        masks.retain(|(key, _, _)| is_new(key));
+        let mut seen = HashSet::new();
+        files.retain(|(key, _)| seen.insert(key.clone()));
+        pages.retain(|(_, key, _)| seen.insert(key.clone()));
+        masks.retain(|(key, _, _)| seen.insert(key.clone()));
+        let candidates = |counter: usize| -> Vec<(ObjectKey, String)> {
+            files
+                .iter()
+                .map(|(key, name)| (key.clone(), spine_numbered_name(name, counter)))
+                .chain(pages.iter().map(|(_, key, page)| (key.clone(), spine_numbered_name(page, counter))))
+                .chain(masks.iter().map(|(key, page, mask)| (key.clone(), spine_mask_name(page, mask, counter))))
+                .collect()
+        };
+        let Some((counter, chosen)) = (1..=MAX_SPINE_COUNTER).map(|counter| (counter, candidates(counter))).find(|(_, chosen)| {
+            let file_names: Vec<String> = chosen.iter().map(|(_, name)| name.clone()).collect();
+            extracted.reserve(dir, &file_names)
+        }) else {
+            continue;
+        };
+        names.files.extend(chosen);
+        if counter < 2 {
+            continue;
+        }
+        for (atlas, _, page) in &pages {
+            let renamed = spine_numbered_name(page, counter);
+            names.atlas_pages.entry(atlas.clone()).or_default().insert(page.clone(), renamed.clone());
+            names.skeleton_pages.entry(skeleton.clone()).or_default().insert(page.clone(), renamed);
+        }
+    }
+    names
 }
 
 fn spine_blend_textures(value: &UnityValue, asset_manager: &AssetManager, asset_name: &str) -> Option<SpineBlendTextures> {
@@ -700,16 +853,17 @@ fn spine_blend_textures(value: &UnityValue, asset_manager: &AssetManager, asset_
     (!pages.is_empty()).then_some(SpineBlendTextures { skeleton, pages })
 }
 
-fn spine_blend_json(spec: &SpineBlendTextures, written: &HashMap<ObjectKey, PathBuf>) -> Option<(String, Vec<u8>)> {
+fn spine_blend_json(spec: &SpineBlendTextures, written: &HashMap<ObjectKey, PathBuf>, renames: Option<&HashMap<String, String>>) -> Option<(String, Vec<u8>)> {
     let skeleton = written.get(&spec.skeleton)?.file_stem()?.to_string_lossy().to_string();
     let mut modes = serde_json::Map::new();
     for (mode, page, texture) in &spec.pages {
+        let page = renames.and_then(|r| r.get(page)).unwrap_or(page);
         let Some(file) = written.get(texture).and_then(|p| p.file_name()).map(|f| f.to_string_lossy().to_string()) else { continue };
         if file.eq_ignore_ascii_case(page) {
             continue;
         }
         let pages = modes.entry(mode.to_string()).or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-        pages.as_object_mut()?.insert(page.clone(), serde_json::Value::String(file));
+        pages.as_object_mut()?.insert(page.to_string(), serde_json::Value::String(file));
     }
     if modes.is_empty() {
         return None;
@@ -725,6 +879,9 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, on_progr
     let mut textures = Vec::new();
     let mut page_textures = HashSet::new();
     let mut blend_specs = Vec::new();
+    let mut atlas_specs = HashMap::new();
+    let mut skeleton_specs = Vec::new();
+    let mut texts = Vec::new();
     let mut written = HashMap::new();
     let total = asset_manager
         .files
@@ -766,7 +923,11 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, on_progr
                 continue;
             }
             if class_id == 114 {
-                page_textures.extend(spine_page_textures(&value, &asset_manager, asset_name));
+                if let Some(spec) = spine_atlas_spec(&value, &asset_manager, asset_name) {
+                    page_textures.extend(spec.pages.iter().map(|(main, _)| main.clone()));
+                    atlas_specs.insert((asset_name.clone(), obj.path_id), spec);
+                }
+                skeleton_specs.extend(spine_skeleton_spec(&value, &asset_manager, asset_name));
                 blend_specs.extend(spine_blend_textures(&value, &asset_manager, asset_name));
             }
             if class_id == 49 || class_id == 114 {
@@ -791,6 +952,10 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, on_progr
                 if let Some((data, kind)) = content {
                     let final_name = common::content_filename(&sanitized_base, &data, kind);
                     let final_data = common::finalize_content(&final_name, data);
+                    if class_id == 49 {
+                        texts.push(((asset_name.clone(), obj.path_id), final_name, final_data));
+                        continue;
+                    }
                     let Some(dest) = extracted.write(out_dir, &final_name, &final_data) else { continue };
                     if final_name.ends_with(".moc3") {
                         moc_stem = Some(common::moc_stem(&sanitized_base));
@@ -811,6 +976,20 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, on_progr
             }
         }
     }
+    let text_names = texts.iter().map(|(key, name, _)| (key.clone(), name.clone())).collect();
+    let spine_names = reserve_spine_names(&asset_manager, &skeleton_specs, &atlas_specs, &text_names, &mut extracted, out_dir);
+    for (key, final_name, final_data) in texts {
+        let renames = spine_names.atlas_pages.get(&key);
+        let final_data = match renames.and_then(|r| std::str::from_utf8(&final_data).ok().map(|text| rename_atlas_pages(text, r))) {
+            Some(text) => text.into_bytes(),
+            None => final_data,
+        };
+        let Some(dest) = extracted.write_named(out_dir, spine_names.files.get(&key), &final_name, &final_data) else { continue };
+        if final_name.ends_with(".moc3") {
+            moc_stem = Some(common::moc_stem(&final_name));
+        }
+        written.insert(key, dest);
+    }
     textures.sort_by_key(|(asset_name, _, path_id)| !page_textures.contains(&(asset_name.to_string(), *path_id)));
     for (asset_name, sf, path_id) in textures {
         on_progress(done, total);
@@ -828,12 +1007,13 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, on_progr
         }
         if let Some(rgba_data) = decompress_unity_texture(&value, &image_data, &sf.unity_version, sf.target_platform, true) {
             if let Ok(png) = encode_png(&rgba_data, width as u32, height as u32) {
-                written.extend(extracted.write(out_dir, &final_name, &png).map(|dest| ((asset_name.to_string(), path_id), dest)));
+                let key = (asset_name.to_string(), path_id);
+                written.extend(extracted.write_named(out_dir, spine_names.files.get(&key), &final_name, &png).map(|dest| (key, dest)));
             }
         }
     }
     for spec in &blend_specs {
-        if let Some((name, json)) = spine_blend_json(spec, &written) {
+        if let Some((name, json)) = spine_blend_json(spec, &written, spine_names.skeleton_pages.get(&spec.skeleton)) {
             extracted.write(out_dir, &name, &json);
         }
     }
@@ -912,3 +1092,35 @@ pub fn extract_unity_assets_from_path_with_progress<P: AsRef<Path>, Q: AsRef<Pat
     extract_assets_internal(asset_manager, out_dir, on_progress)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renames_only_page_lines() {
+        let renames = HashMap::from([("a.png".to_string(), "a (2).png".to_string()), ("b.png".to_string(), "b (2).png".to_string())]);
+        let v3 = "\r\na.png\r\nsize: 4,4\r\na.png\r\n  rotate: false\r\n\r\nb.png\r\nsize: 4,4\r\n";
+        assert_eq!(rename_atlas_pages(v3, &renames), "\r\na (2).png\r\nsize: 4,4\r\na.png\r\n  rotate: false\r\n\r\nb (2).png\r\nsize: 4,4\r\n");
+        let v4 = "a.png\nsize:4,4\nregion\nbounds:0,0,1,1\n\nc.png\nsize:4,4\n";
+        assert_eq!(rename_atlas_pages(v4, &renames), "a (2).png\nsize:4,4\nregion\nbounds:0,0,1,1\n\nc.png\nsize:4,4\n");
+    }
+
+    #[test]
+    fn mask_follows_numbered_page_stem() {
+        assert_eq!(spine_mask_name("p.png", "p_alpha.png", 1), "p_alpha.png");
+        assert_eq!(spine_mask_name("p.png", "p_alpha.png", 2), "p (2)_alpha.png");
+        assert_eq!(spine_mask_name("p.png", "other.png", 3), "other (3).png");
+        assert_eq!(spine_numbered_name("s.skel", 2), "s (2).skel");
+    }
+
+    #[test]
+    fn reserve_rejects_claimed_and_duplicate_names() {
+        let dir = Path::new("out");
+        let mut files = ExtractedFiles::default();
+        assert!(files.reserve(dir, &["a.skel".to_string(), "a.atlas".to_string()]));
+        assert!(!files.reserve(dir, &["A.atlas".to_string()]));
+        assert!(!files.reserve(dir, &["x.png".to_string(), "X.png".to_string()]));
+        assert!(files.reserve(dir, &["a (2).skel".to_string(), "a (2).atlas".to_string()]));
+    }
+}
