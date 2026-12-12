@@ -175,6 +175,17 @@ impl Metadata {
         (!name.is_empty()).then_some(name)
     }
 
+    pub fn script_values(&self, entry: &MetadataFile, fields: &[&str]) -> Vec<UnityValue> {
+        entry
+            .file
+            .objects
+            .iter()
+            .filter(|o| o.class_id == 114)
+            .filter(|o| o.serialized_type.as_ref().is_some_and(|t| fields.iter().all(|f| t.nodes.iter().any(|n| n.m_Level == 1 && n.m_Name == *f))))
+            .filter_map(|o| self.read_object(entry, o, o.byte_size).ok())
+            .collect()
+    }
+
     pub fn object_names(&self, entry: &MetadataFile, class_id: i32) -> Vec<String> {
         entry.file.objects.iter().filter(|o| o.class_id == class_id).filter_map(|o| self.object_name(entry, o)).collect()
     }

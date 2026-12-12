@@ -749,6 +749,13 @@ fn spine_mask_name(page: &str, mask: &str, counter: usize) -> String {
     }
 }
 
+fn spine_atlas_name(skeleton: &str, atlas: &str) -> Option<String> {
+    let lower = skeleton.to_ascii_lowercase();
+    let stem = &skeleton[..[".skel", ".json"].iter().filter_map(|ext| lower.rfind(ext)).max()?];
+    let ext = &atlas[atlas.to_ascii_lowercase().rfind(".atlas")?..];
+    (!stem.is_empty()).then(|| format!("{stem}{ext}"))
+}
+
 fn rename_atlas_pages(text: &str, renames: &HashMap<String, String>) -> String {
     let mut expect_page = true;
     text.split_inclusive('\n')
@@ -772,6 +779,7 @@ struct SpineNames {
     files: HashMap<ObjectKey, String>,
     atlas_pages: HashMap<ObjectKey, HashMap<String, String>>,
     skeleton_pages: HashMap<ObjectKey, HashMap<String, String>>,
+    copies: HashMap<ObjectKey, Vec<String>>,
 }
 
 const MAX_SPINE_COUNTER: usize = 64;
@@ -791,8 +799,13 @@ fn reserve_spine_names(
         let mut files: Vec<(ObjectKey, String)> = text_names.get(skeleton).map(|name| (skeleton.clone(), name.clone())).into_iter().collect();
         let mut pages = Vec::new();
         let mut masks = Vec::new();
-        for spec in atlas_keys.iter().filter_map(|key| atlases.get(key)) {
-            files.extend(text_names.get(&spec.text).map(|name| (spec.text.clone(), name.clone())));
+        let specs: Vec<&SpineAtlasSpec> = atlas_keys.iter().filter_map(|key| atlases.get(key)).collect();
+        let skeleton_name = text_names.get(skeleton).filter(|_| specs.len() == 1);
+        for spec in specs {
+            files.extend(text_names.get(&spec.text).map(|name| {
+                let name = skeleton_name.and_then(|skel| spine_atlas_name(skel, name)).unwrap_or_else(|| name.clone());
+                (spec.text.clone(), name)
+            }));
             for (main, others) in &spec.pages {
                 let Some(page) = texture_name_of(main) else { continue };
                 for other in others {
@@ -802,6 +815,11 @@ fn reserve_spine_names(
             }
         }
         let is_new = |key: &ObjectKey| !names.files.contains_key(key);
+        let copies: Vec<(ObjectKey, String)> = if skeleton_name.is_some() && is_new(skeleton) {
+            files.iter().filter(|(key, _)| key != skeleton && !is_new(key)).cloned().collect()
+        } else {
+            Vec::new()
+        };
         files.retain(|(key, _)| is_new(key));
         pages.retain(|(_, key, _)| is_new(key));
         masks.retain(|(key, _, _)| is_new(key));
@@ -815,6 +833,7 @@ fn reserve_spine_names(
                 .map(|(key, name)| (key.clone(), spine_numbered_name(name, counter)))
                 .chain(pages.iter().map(|(_, key, page)| (key.clone(), spine_numbered_name(page, counter))))
                 .chain(masks.iter().map(|(key, page, mask)| (key.clone(), spine_mask_name(page, mask, counter))))
+                .chain(copies.iter().map(|(key, name)| (key.clone(), spine_numbered_name(name, counter))))
                 .collect()
         };
         let Some((counter, chosen)) = (1..=MAX_SPINE_COUNTER).map(|counter| (counter, candidates(counter))).find(|(_, chosen)| {
@@ -823,6 +842,13 @@ fn reserve_spine_names(
         }) else {
             continue;
         };
+        let mut chosen = chosen;
+        for (atlas, name) in chosen.split_off(chosen.len() - copies.len()) {
+            if let Some(renames) = names.atlas_pages.get(&atlas).cloned() {
+                names.skeleton_pages.entry(skeleton.clone()).or_default().extend(renames);
+            }
+            names.copies.entry(atlas).or_default().push(name);
+        }
         names.files.extend(chosen);
         if counter < 2 {
             continue;
@@ -984,6 +1010,9 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, on_progr
             Some(text) => text.into_bytes(),
             None => final_data,
         };
+        for copy in spine_names.copies.get(&key).into_iter().flatten() {
+            extracted.write_reserved(out_dir, copy, &final_data);
+        }
         let Some(dest) = extracted.write_named(out_dir, spine_names.files.get(&key), &final_name, &final_data) else { continue };
         if final_name.ends_with(".moc3") {
             moc_stem = Some(common::moc_stem(&final_name));
@@ -1112,6 +1141,11 @@ mod tests {
         assert_eq!(spine_mask_name("p.png", "p_alpha.png", 2), "p (2)_alpha.png");
         assert_eq!(spine_mask_name("p.png", "other.png", 3), "other (3).png");
         assert_eq!(spine_numbered_name("s.skel", 2), "s (2).skel");
+        assert_eq!(spine_atlas_name("S_01.skel", "s01.atlas").as_deref(), Some("S_01.atlas"));
+        assert_eq!(spine_atlas_name("S_01.skel.bytes", "s01.atlas.txt").as_deref(), Some("S_01.atlas.txt"));
+        assert_eq!(spine_atlas_name("S.json", "a.atlas").as_deref(), Some("S.atlas"));
+        assert_eq!(spine_atlas_name("S", "a.atlas"), None);
+        assert_eq!(spine_atlas_name("S.skel", "a.txt"), None);
     }
 
     #[test]
