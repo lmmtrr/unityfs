@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use crate::assets::AssetManager;
 use crate::value::UnityValue;
+use crate::spine_variant::{material_overrides, tex_env_textures, variant_mask_name, variant_skeleton_name};
 use crate::export_common as common;
 use crate::classes::TryFromUnityValue;
 
@@ -607,7 +608,7 @@ pub fn decompress_unity_texture(value: &UnityValue, image_data: &[u8], version: 
     Some(out)
 }
 
-pub(crate) fn sanitized_base_name(name: &str) -> String {
+pub fn sanitized_base_name(name: &str) -> String {
     let base_name = Path::new(name).file_name().map_or_else(|| name.to_string(), |f| f.to_string_lossy().to_string());
     base_name.replace(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.', "")
 }
@@ -686,19 +687,9 @@ fn resolve_key(asset_manager: &AssetManager, asset_name: &str, pptr: &UnityValue
 fn material_textures(asset_manager: &AssetManager, asset_name: &str, material: &UnityValue) -> Vec<(String, ObjectKey)> {
     let Some((material_file, (_, material_id))) = resolve_key(asset_manager, asset_name, material) else { return Vec::new() };
     let Ok(material) = asset_manager.read_object_value(&material_file, 0, material_id) else { return Vec::new() };
-    let Some(UnityValue::Array(tex_envs)) = material.get("m_SavedProperties").and_then(|p| p.get("m_TexEnvs")) else { return Vec::new() };
-    tex_envs
-        .iter()
-        .filter_map(|entry| {
-            let (key, env) = match entry {
-                UnityValue::Map(m) => (m.get("first")?, m.get("second")?),
-                UnityValue::Array(a) if a.len() == 2 => (&a[0], &a[1]),
-                _ => return None,
-            };
-            let property = key.as_str().or_else(|| key.get("name")?.as_str())?.to_string();
-            let (_, texture) = resolve_key(asset_manager, &material_file, env.get("m_Texture")?)?;
-            Some((property, texture))
-        })
+    tex_env_textures(&material)
+        .into_iter()
+        .filter_map(|(property, texture)| Some((property, resolve_key(asset_manager, &material_file, texture)?.1)))
         .collect()
 }
 
@@ -766,8 +757,13 @@ fn rename_atlas_pages(text: &str, renames: &HashMap<String, String>) -> String {
                 return line.to_string();
             }
             let is_page = std::mem::replace(&mut expect_page, false);
-            match renames.get(trimmed).filter(|_| is_page) {
+            if !is_page {
+                return line.to_string();
+            }
+            let sanitized = sanitized_base_name(trimmed);
+            match renames.get(trimmed).or_else(|| renames.get(&sanitized)) {
                 Some(renamed) => line.replacen(trimmed, renamed, 1),
+                None if !sanitized.is_empty() && sanitized != trimmed => line.replacen(trimmed, &sanitized, 1),
                 None => line.to_string(),
             }
         })
@@ -862,6 +858,82 @@ fn reserve_spine_names(
     names
 }
 
+struct SpineVariant {
+    skeleton: ObjectKey,
+    pages: Vec<(ObjectKey, ObjectKey, Vec<ObjectKey>)>,
+}
+
+fn spine_variant_spec(value: &UnityValue, asset_manager: &AssetManager, asset_name: &str) -> Option<SpineVariant> {
+    let overrides = material_overrides(value);
+    if overrides.is_empty() {
+        return None;
+    }
+    let (renderer_file, (_, renderer_id)) = resolve_key(asset_manager, asset_name, value.get("skeletonRenderer")?)?;
+    let renderer = asset_manager.read_object_value(&renderer_file, 0, renderer_id).ok()?;
+    let (data_file, (_, data_id)) = resolve_key(asset_manager, &renderer_file, renderer.get("skeletonDataAsset")?)?;
+    let data = asset_manager.read_object_value(&data_file, 0, data_id).ok()?;
+    let (_, skeleton) = resolve_key(asset_manager, &data_file, data.get("skeletonJSON")?)?;
+    let pages: Vec<_> = overrides
+        .into_iter()
+        .filter_map(|(original, replacement)| {
+            let original = material_main_texture(asset_manager, asset_name, original)?;
+            let textures = material_textures(asset_manager, asset_name, replacement);
+            let main = textures.iter().find_map(|(property, key)| (property == "_MainTex").then(|| key.clone()))?;
+            let others = textures.into_iter().map(|(_, key)| key).filter(|key| *key != main).collect();
+            (main != original).then_some((original, main, others))
+        })
+        .collect();
+    (!pages.is_empty()).then_some(SpineVariant { skeleton, pages })
+}
+
+fn write_spine_variant(
+    variant: &SpineVariant,
+    asset_manager: &AssetManager,
+    skeletons: &[(ObjectKey, Vec<ObjectKey>)],
+    atlases: &HashMap<ObjectKey, SpineAtlasSpec>,
+    written: &HashMap<ObjectKey, PathBuf>,
+    extracted: &mut ExtractedFiles,
+    dir: &Path,
+) -> Option<()> {
+    let file_name = |key: &ObjectKey| written.get(key).and_then(|p| p.file_name()).map(|f| f.to_string_lossy().to_string());
+    let skeleton_path = written.get(&variant.skeleton)?;
+    let skeleton_file = file_name(&variant.skeleton)?;
+    let atlas_keys: Vec<&ObjectKey> = skeletons.iter().filter(|(key, _)| *key == variant.skeleton).flat_map(|(_, atlases)| atlases).collect();
+    let [atlas_key] = atlas_keys.as_slice() else { return None };
+    let atlas_text = &atlases.get(*atlas_key)?.text;
+    let atlas_path = written.get(atlas_text)?;
+    let mut renames = HashMap::new();
+    let mut masks = Vec::new();
+    let mut name = None;
+    for (original, replacement, others) in &variant.pages {
+        let (Some(page), Some(page_replacement)) = (file_name(original), file_name(replacement)) else { continue };
+        if name.is_none() {
+            name = texture_name(asset_manager, original)
+                .zip(texture_name(asset_manager, replacement))
+                .and_then(|(o, r)| variant_skeleton_name(&skeleton_file, &o, &r));
+        }
+        masks.extend(others.iter().filter_map(|other| Some((page.clone(), page_replacement.clone(), written.get(other)?.clone()))));
+        renames.insert(page, page_replacement);
+    }
+    let name = name?;
+    let atlas_name = spine_atlas_name(&name, &file_name(atlas_text)?)?;
+    let atlas = rename_atlas_pages(&fs::read_to_string(atlas_path).ok()?, &renames);
+    let skeleton_data = fs::read(skeleton_path).ok()?;
+    if !extracted.reserve(dir, &[name.clone(), atlas_name.clone()]) {
+        return None;
+    }
+    extracted.write_reserved(dir, &name, &skeleton_data)?;
+    extracted.write_reserved(dir, &atlas_name, atlas.as_bytes())?;
+    for (page, page_replacement, mask_path) in masks {
+        let mask = mask_path.file_name()?.to_string_lossy().to_string();
+        let Some(target) = variant_mask_name(&page, &page_replacement, &mask).filter(|target| !target.eq_ignore_ascii_case(&mask)) else { continue };
+        if let Ok(data) = fs::read(&mask_path) {
+            extracted.write(dir, &target, &data);
+        }
+    }
+    Some(())
+}
+
 fn spine_blend_textures(value: &UnityValue, asset_manager: &AssetManager, asset_name: &str) -> Option<SpineBlendTextures> {
     let blend = value.get("blendModeMaterials")?;
     let (_, skeleton) = resolve_key(asset_manager, asset_name, value.get("skeletonJSON")?)?;
@@ -907,6 +979,7 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, on_progr
     let mut blend_specs = Vec::new();
     let mut atlas_specs = HashMap::new();
     let mut skeleton_specs = Vec::new();
+    let mut variant_specs = Vec::new();
     let mut texts = Vec::new();
     let mut written = HashMap::new();
     let total = asset_manager
@@ -936,6 +1009,9 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, on_progr
                 Ok(v) => v,
                 Err(_) => continue,
             };
+            if class_id == 114 {
+                variant_specs.extend(spine_variant_spec(&value, &asset_manager, asset_name));
+            }
             let name = match value.get("m_Name") {
                 Some(UnityValue::String(s)) if !s.is_empty() => s.clone(),
                 _ => continue,
@@ -1004,8 +1080,10 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, on_progr
     }
     let text_names = texts.iter().map(|(key, name, _)| (key.clone(), name.clone())).collect();
     let spine_names = reserve_spine_names(&asset_manager, &skeleton_specs, &atlas_specs, &text_names, &mut extracted, out_dir);
+    let atlas_texts: HashSet<ObjectKey> = atlas_specs.values().map(|spec| spec.text.clone()).collect();
+    let no_renames = HashMap::new();
     for (key, final_name, final_data) in texts {
-        let renames = spine_names.atlas_pages.get(&key);
+        let renames = spine_names.atlas_pages.get(&key).or_else(|| atlas_texts.contains(&key).then_some(&no_renames));
         let final_data = match renames.and_then(|r| std::str::from_utf8(&final_data).ok().map(|text| rename_atlas_pages(text, r))) {
             Some(text) => text.into_bytes(),
             None => final_data,
@@ -1040,6 +1118,9 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, on_progr
                 written.extend(extracted.write_named(out_dir, spine_names.files.get(&key), &final_name, &png).map(|dest| (key, dest)));
             }
         }
+    }
+    for variant in &variant_specs {
+        write_spine_variant(variant, &asset_manager, &skeleton_specs, &atlas_specs, &written, &mut extracted, out_dir);
     }
     for spec in &blend_specs {
         if let Some((name, json)) = spine_blend_json(spec, &written, spine_names.skeleton_pages.get(&spec.skeleton)) {
@@ -1133,6 +1214,13 @@ mod tests {
         assert_eq!(rename_atlas_pages(v3, &renames), "\r\na (2).png\r\nsize: 4,4\r\na.png\r\n  rotate: false\r\n\r\nb (2).png\r\nsize: 4,4\r\n");
         let v4 = "a.png\nsize:4,4\nregion\nbounds:0,0,1,1\n\nc.png\nsize:4,4\n";
         assert_eq!(rename_atlas_pages(v4, &renames), "a (2).png\nsize:4,4\nregion\nbounds:0,0,1,1\n\nc.png\nsize:4,4\n");
+    }
+
+    #[test]
+    fn sanitizes_page_lines_like_texture_files() {
+        let renames = HashMap::from([("b_1.png".to_string(), "b_1 (2).png".to_string())]);
+        let text = "\na_ 1.png\nsize: 4,4\na_ 1.png\n\nb_ 1.png\nsize: 4,4\n";
+        assert_eq!(rename_atlas_pages(text, &renames), "\na_1.png\nsize: 4,4\na_ 1.png\n\nb_1 (2).png\nsize: 4,4\n");
     }
 
     #[test]

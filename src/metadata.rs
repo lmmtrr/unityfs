@@ -186,6 +186,33 @@ impl Metadata {
             .collect()
     }
 
+    pub fn spine_variant_skeletons(&self, entry: &MetadataFile) -> Vec<String> {
+        use crate::spine_variant::{CUSTOM_MATERIALS_FIELDS, main_texture, material_overrides, variant_skeleton_name};
+        let local = |pptr: &UnityValue| match pptr {
+            UnityValue::PPtr { file_id: 0, path_id } => entry.file.object_map.get(path_id).map(|&i| &entry.file.objects[i]),
+            _ => None,
+        };
+        let value_of = |pptr: &UnityValue| local(pptr).and_then(|o| self.read_object(entry, o, o.byte_size).ok());
+        let texture_name = |material: &UnityValue| value_of(material).and_then(|m| self.object_name(entry, local(main_texture(&m)?)?));
+        let mut names = Vec::new();
+        for component in self.script_values(entry, &CUSTOM_MATERIALS_FIELDS) {
+            let Some(skeleton) = component
+                .get("skeletonRenderer")
+                .and_then(value_of)
+                .and_then(|renderer| value_of(renderer.get("skeletonDataAsset")?))
+                .and_then(|data| self.object_name(entry, local(data.get("skeletonJSON")?)?))
+            else {
+                continue;
+            };
+            let skeleton = crate::extractor::sanitized_base_name(&skeleton);
+            let name = material_overrides(&component).into_iter().find_map(|(original, replacement)| variant_skeleton_name(&skeleton, &texture_name(original)?, &texture_name(replacement)?));
+            if let Some(name) = name.filter(|n| !names.contains(n)) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
     pub fn object_names(&self, entry: &MetadataFile, class_id: i32) -> Vec<String> {
         entry.file.objects.iter().filter(|o| o.class_id == class_id).filter_map(|o| self.object_name(entry, o)).collect()
     }
