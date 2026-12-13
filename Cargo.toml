@@ -20,6 +20,7 @@ lewton = { version = "0.10", default-features = false }
 image = "0.25"
 png = "0.18"
 texture2ddecoder = "0.1"
+bcdec_rs = "0.2"
 memmap2 = "0.9"
 aes = "0.9"
 flate2 = "1"

@@ -140,6 +140,23 @@ fn decode_eac(data: &[u8], width: usize, height: usize, two_channels: bool, sign
     true
 }
 
+fn decode_bc7(data: &[u8], width: usize, height: usize, pixels: &mut [u32]) -> bool {
+    let blocks_w = width / 4;
+    let blocks = blocks_w * (height / 4);
+    if data.len() < blocks * 16 || pixels.len() < width * height {
+        return false;
+    }
+    let mut block = [0u8; 64];
+    for (i, compressed) in data.chunks_exact(16).take(blocks).enumerate() {
+        bcdec_rs::bc7(compressed, &mut block, 16);
+        let (bx, by) = (i % blocks_w * 4, i / blocks_w * 4);
+        for (k, px) in block.chunks_exact(4).enumerate() {
+            pixels[(by + k / 4) * width + bx + k % 4] = u32::from_le_bytes([px[2], px[1], px[0], px[3]]);
+        }
+    }
+    true
+}
+
 fn minimum_input_size(format: i32, width: usize, height: usize) -> Option<usize> {
     let pixels = |bytes: usize| width.saturating_mul(height).saturating_mul(bytes);
     let blocks = |block_width: usize, block_height: usize, bytes: usize| width.div_ceil(block_width).saturating_mul(height.div_ceil(block_height)).saturating_mul(bytes);
@@ -428,7 +445,7 @@ fn decode_texture(width: usize, height: usize, format: i32, image_data: &[u8], v
             success = texture2ddecoder::decode_bc6(safe_image_data, aligned_w, aligned_h, &mut decompressed, false).is_ok();
         }
         25 => {
-            success = texture2ddecoder::decode_bc7(safe_image_data, aligned_w, aligned_h, &mut decompressed).is_ok();
+            success = decode_bc7(safe_image_data, aligned_w, aligned_h, &mut decompressed);
         }
         26 => {
             success = texture2ddecoder::decode_bc4(safe_image_data, aligned_w, aligned_h, &mut decompressed).is_ok();
@@ -1244,5 +1261,23 @@ mod tests {
         assert!(!files.reserve(dir, &["A.atlas".to_string()]));
         assert!(!files.reserve(dir, &["x.png".to_string(), "X.png".to_string()]));
         assert!(files.reserve(dir, &["a (2).skel".to_string(), "a (2).atlas".to_string()]));
+    }
+
+    #[test]
+    fn bc7_matches_texture2ddecoder() {
+        let (w, h) = (12, 8);
+        let mut state = 0x2545f4914f6cdd1du64;
+        let data: Vec<u8> = (0..w * h).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 24) as u8
+        }).collect();
+        let mut expected = vec![0u32; w * h];
+        texture2ddecoder::decode_bc7(&data, w, h, &mut expected).unwrap();
+        let mut actual = vec![0u32; w * h];
+        assert!(decode_bc7(&data, w, h, &mut actual));
+        assert_eq!(actual, expected);
+        assert!(!decode_bc7(&data[..data.len() - 1], w, h, &mut actual));
     }
 }
