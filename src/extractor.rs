@@ -157,6 +157,24 @@ fn decode_bc7(data: &[u8], width: usize, height: usize, pixels: &mut [u32]) -> b
     true
 }
 
+pub fn decode_bc6h(data: &[u8], width: usize, height: usize, pixels: &mut [u32], signed: bool) -> bool {
+    let blocks_w = width / 4;
+    let blocks = blocks_w * (height / 4);
+    if data.len() < blocks * 16 || pixels.len() < width * height {
+        return false;
+    }
+    let to_u8 = |v: f32| (v * 255.0).clamp(0.0, 255.0) as u8;
+    let mut block = [0f32; 48];
+    for (i, compressed) in data.chunks_exact(16).take(blocks).enumerate() {
+        bcdec_rs::bc6h_float(compressed, &mut block, 12, signed);
+        let (bx, by) = (i % blocks_w * 4, i / blocks_w * 4);
+        for (k, px) in block.chunks_exact(3).enumerate() {
+            pixels[(by + k / 4) * width + bx + k % 4] = u32::from_le_bytes([to_u8(px[2]), to_u8(px[1]), to_u8(px[0]), 255]);
+        }
+    }
+    true
+}
+
 fn minimum_input_size(format: i32, width: usize, height: usize) -> Option<usize> {
     let pixels = |bytes: usize| width.saturating_mul(height).saturating_mul(bytes);
     let blocks = |block_width: usize, block_height: usize, bytes: usize| width.div_ceil(block_width).saturating_mul(height.div_ceil(block_height)).saturating_mul(bytes);
@@ -442,7 +460,7 @@ fn decode_texture(width: usize, height: usize, format: i32, image_data: &[u8], v
             success = true;
         }
         24 => {
-            success = texture2ddecoder::decode_bc6(safe_image_data, aligned_w, aligned_h, &mut decompressed, false).is_ok();
+            success = decode_bc6h(safe_image_data, aligned_w, aligned_h, &mut decompressed, false);
         }
         25 => {
             success = decode_bc7(safe_image_data, aligned_w, aligned_h, &mut decompressed);
@@ -1279,5 +1297,15 @@ mod tests {
         assert!(decode_bc7(&data, w, h, &mut actual));
         assert_eq!(actual, expected);
         assert!(!decode_bc7(&data[..data.len() - 1], w, h, &mut actual));
+    }
+
+    #[test]
+    fn bc6h_mode15_uses_second_endpoint() {
+        let mut block = [0xFFu8; 16];
+        block[0] = 0xEF;
+        let mut pixels = [0u32; 16];
+        assert!(decode_bc6h(&block, 4, 4, &mut pixels, false));
+        assert_eq!(pixels, [u32::MAX; 16]);
+        assert!(!decode_bc6h(&block[..15], 4, 4, &mut pixels, false));
     }
 }
