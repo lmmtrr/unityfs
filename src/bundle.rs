@@ -217,6 +217,10 @@ impl BundleFile {
     }
 
     pub fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>, String> {
+        self.read_range_with(offset, len, true)
+    }
+
+    fn read_range_with(&self, offset: u64, len: u64, cache: bool) -> Result<Vec<u8>, String> {
         let total = self.blocks.last().map_or(0, |b| b.uncompressed_offset + b.uncompressed_size as u64);
         let end = offset.checked_add(len).filter(|&e| e <= total).ok_or_else(|| format!("range {}+{} out of bundle data", offset, len))?;
         let mut out = Vec::with_capacity(len as usize);
@@ -231,6 +235,7 @@ impl BundleFile {
             if b.flags & 0x3F == 0 {
                 let s = b.compressed_offset as usize;
                 out.extend_from_slice(self.source.get(s + lo..s + hi).ok_or_else(|| format!("block {} out of bundle data", i))?);
+            } else if !cache && lo == 0 && hi == b.uncompressed_size as usize && self.decompress_into(i, &mut out)? {
             } else {
                 out.extend_from_slice(self.block_data(i)?.get(lo..hi).ok_or_else(|| format!("block {} shorter than declared", i))?);
             }
@@ -241,9 +246,26 @@ impl BundleFile {
         Ok(out)
     }
 
+    fn decompress_into(&self, index: usize, out: &mut Vec<u8>) -> Result<bool, String> {
+        let b = &self.blocks[index];
+        let encrypted = self.decryptor.is_some() && b.flags & 0x100 != 0;
+        if encrypted || !matches!(b.flags & 0x3F, 2 | 3) || self.cache.lock().unwrap().contains_key(&index) {
+            return Ok(false);
+        }
+        let start = b.compressed_offset as usize;
+        let raw = self.source.get(start..start + b.compressed_size as usize).ok_or_else(|| format!("block {} out of bundle data", index))?;
+        let at = out.len();
+        out.resize(at + b.uncompressed_size as usize, 0);
+        match lz4_flex::decompress_into(raw, &mut out[at..]) {
+            Ok(n) if n == b.uncompressed_size as usize => Ok(true),
+            Ok(n) => Err(format!("block {}: LZ4: {} bytes, expected {}", index, n, b.uncompressed_size)),
+            Err(e) => Err(format!("block {}: LZ4: {} (compressed={}, uncompressed={})", index, e, raw.len(), b.uncompressed_size)),
+        }
+    }
+
     pub fn read_node(&self, index: usize) -> Result<Vec<u8>, String> {
         let n = &self.nodes[index];
-        self.read_range(n.offset, n.size)
+        self.read_range_with(n.offset, n.size, false)
     }
 
     pub fn read_node_range(&self, index: usize, offset: u64, len: u64) -> Result<Vec<u8>, String> {
