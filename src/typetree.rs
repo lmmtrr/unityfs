@@ -199,7 +199,7 @@ impl<'a> TypeTreeReader<'a> {
         *index += 2;
         let size = self.reader.read_i32();
         let byte_element = nodes.get(array_node_index + 2).is_some_and(|e| matches!(e.m_Type.as_str(), "UInt8" | "SInt8" | "char")) && array_node_index + 3 == end;
-        if self.class_id == 114 && byte_element {
+        if matches!(self.class_id, 48 | 114) && byte_element {
             *index = end - 1;
             if size < 0 || size as usize > self.obj_end.saturating_sub(self.reader.pos) {
                 self.reader.pos = self.obj_end.min(self.reader.data.len());

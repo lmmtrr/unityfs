@@ -171,7 +171,25 @@ impl AssetManager {
             endian: sf.endian,
             unity_version: sf.unity_version.clone(),
         };
+        if obj.class_id == 114 && !sf.enable_type_tree {
+            if let Some(nodes) = crate::managed::installed().and_then(|managed| self.managed_nodes(file_name, &managed, obj, &mut reader, &sf.ref_types, &sf.unity_version)) {
+                return obj.read_nodes_with(&mut reader, &sf.ref_types, &nodes, skip, packed);
+            }
+        }
         obj.read_typetree_with(&mut reader, &sf.ref_types, skip, packed)
+    }
+
+    fn managed_nodes(&self, file_name: &str, managed: &crate::managed::Assemblies, obj: &crate::objectreader::ObjectReader, reader: &mut crate::reader::Reader, ref_types: &[crate::serializedfile::RefType], version: &crate::UnityVersion) -> Option<std::sync::Arc<[crate::serializedfile::TypeTreeNode]>> {
+        let base = obj.read_typetree_with(reader, ref_types, &[], &[]).ok()?;
+        let Some(crate::value::UnityValue::PPtr { file_id, path_id }) = base.get("m_Script") else { return None };
+        let script = self.read_object_value(file_name, *file_id, *path_id).ok()?;
+        let text = |key: &str| script.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let class = text("m_ClassName");
+        if class.is_empty() {
+            return None;
+        }
+        let nodes = obj.serialized_type.as_ref().map(|t| t.nodes.clone())?;
+        managed.type_tree(&text("m_AssemblyName"), &text("m_Namespace"), &class, version, &nodes)
     }
 }
 

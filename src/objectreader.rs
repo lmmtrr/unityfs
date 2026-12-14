@@ -1,5 +1,5 @@
 use crate::reader::Reader;
-use crate::serializedfile::SerializedType;
+use crate::serializedfile::{SerializedType, TypeTreeNode};
 use crate::typetree::TypeTreeReader;
 use crate::value::UnityValue;
 
@@ -44,6 +44,10 @@ impl ObjectReader {
             Some(t) if !t.nodes.is_empty() => &t.nodes,
             _ => return Err(format!("No TypeTree nodes found for class_id {}", self.class_id)),
         };
+        self.read_nodes_with(reader, ref_types, nodes, skip, packed)
+    }
+
+    pub fn read_nodes_with(&self, reader: &mut Reader, ref_types: &[crate::serializedfile::RefType], nodes: &[TypeTreeNode], skip: &[&str], packed: &[&str]) -> Result<UnityValue, String> {
         let mut obj_reader = reader.absolute_reader(self.byte_start, self.byte_size);
         let mut tt_reader = TypeTreeReader::new(&mut obj_reader, self.byte_start.saturating_add(self.byte_size), ref_types, self.class_id);
         tt_reader.skip = skip;

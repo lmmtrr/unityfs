@@ -12,7 +12,9 @@ pub struct ExportOptions {
     pub metadata: bool,
     pub objects: Option<HashMap<String, HashSet<i64>>>,
     pub dependencies: Vec<PathBuf>,
+    pub name_sources: Vec<PathBuf>,
     pub mono_behaviour_json: bool,
+    pub hdr: bool,
 }
 
 impl ExportOptions {
@@ -37,8 +39,8 @@ pub fn export_bundle_file(file_path: &Path, out_dir: &Path, options: &ExportOpti
         .to_string_lossy();
     let mut asset_manager = AssetManager::open_path(file_path).map_err(|e| format!("{}: {}", file_path.display(), e))?;
     let own: HashSet<String> = asset_manager.files.keys().cloned().collect();
-    let wants_sprites = asset_manager.files.iter().any(|(name, sf)| sf.objects.iter().any(|o| o.class_id == 213 && options.wants(name, o.path_id)));
-    if wants_sprites {
+    let wants_dependencies = asset_manager.files.iter().any(|(name, sf)| sf.objects.iter().any(|o| matches!(o.class_id, 213 | 74) && options.wants(name, o.path_id)));
+    if wants_dependencies {
         for dep in &options.dependencies {
             if let Err(e) = asset_manager.add_dependency(dep) {
                 eprintln!("[{}]     Warning: dependency not loaded: {}", file_stem, e);
@@ -55,6 +57,7 @@ pub fn export_bundle_file(file_path: &Path, out_dir: &Path, options: &ExportOpti
     let moc_stem = std::sync::Mutex::new(None);
     let mut count = 0;
     let mut sprites = crate::classes::sprite::SpriteAtlases::open(&asset_manager);
+    let mut clip_names: Option<crate::anim::ClipNames> = None;
     for (asset_name, sf) in asset_manager.files.iter().filter(|(name, _)| own.contains(*name)) {
         let mut objects: Vec<_> = sf.objects.iter().collect();
         objects.sort_by_key(|o| o.class_id == 213);
@@ -64,8 +67,8 @@ pub fn export_bundle_file(file_path: &Path, out_dir: &Path, options: &ExportOpti
                 continue;
             }
             let supported = match class_id {
-                28 | 49 | 83 | 48 | 128 | 152 | 329 | 114 | 213 => true,
-                1 | 4 | 21 | 74 | 115 => options.metadata,
+                28 | 49 | 83 | 48 | 128 | 152 | 329 | 114 | 213 | 74 => true,
+                1 | 4 | 21 | 115 => options.metadata,
                 _ => false,
             };
             if !supported {
@@ -82,14 +85,26 @@ pub fn export_bundle_file(file_path: &Path, out_dir: &Path, options: &ExportOpti
             };
             let fallback = format!("{}_{}", t_name.to_lowercase(), path_id);
             let success = match class_id {
-                28 => extract_texture2d(&unity_value, &sf.unity_version, sf.target_platform, &bundle_output_dir, &asset_manager, flat, pb, &fallback),
+                28 => extract_texture2d(&unity_value, &sf.unity_version, sf.target_platform, &bundle_output_dir, &asset_manager, flat, options.hdr, pb, &fallback),
                 49 => extract_text_asset(&unity_value, &bundle_output_dir, flat, pb, &fallback),
                 213 => extract_sprite(&unity_value, asset_name, &mut sprites, &bundle_output_dir, pb, &fallback),
                 83 => extract_audioclip(&unity_value, &bundle_output_dir, &asset_manager, asset_name, flat, pb, &fallback),
                 128 => extract_font(&unity_value, &bundle_output_dir, flat, pb, &fallback),
-                48 => extract_shader(&unity_value, &bundle_output_dir, flat, pb, &fallback),
+                48 => extract_shader(&unity_value, &sf.unity_version, &bundle_output_dir, flat, pb, &fallback),
                 329 => extract_videoclip(&unity_value, &bundle_output_dir, &asset_manager, "VideoClip", flat, pb, &fallback),
                 152 => extract_videoclip(&unity_value, &bundle_output_dir, &asset_manager, "MovieTexture", flat, pb, &fallback),
+                74 => {
+                    let names = clip_names.get_or_insert_with(|| {
+                        let mut names = crate::anim::ClipNames::collect(&asset_manager);
+                        names.add_files(&options.name_sources, &crate::anim::wanted_paths(&asset_manager));
+                        names
+                    });
+                    let success = extract_anim(&unity_value, names, &sf.unity_version, &asset_manager, asset_name, &bundle_output_dir, flat, pb, &fallback);
+                    if options.metadata {
+                        dump_asset_as_json(class_id, t_name, &unity_value, &bundle_output_dir, flat, path_id);
+                    }
+                    success
+                }
                 114 => {
                     let success = extract_monobehaviour(
                         &unity_value,
@@ -349,12 +364,18 @@ fn extract_texture2d(
     output_dir: &Path,
     asset_manager: &AssetManager,
     by_file: bool,
+    hdr: bool,
     pb: &Log,
     fallback: &str,
 ) -> bool {
     let name = match val.get("m_Name") {
         Some(UnityValue::String(s)) if !s.is_empty() => s.clone(),
         _ => "texture".to_string(),
+    };
+    let texture_dir = if by_file {
+        output_dir.to_path_buf()
+    } else {
+        output_dir.join("Texture2D")
     };
     let width = match val.get("m_Width") {
         Some(v) => i32::try_from_unity_value(v).unwrap_or(0) as usize,
@@ -375,6 +396,12 @@ fn extract_texture2d(
     if image_data.is_empty() {
         return false;
     }
+    if hdr && let Some((w, h, rgba)) = crate::hdr::decode_hdr_texture(val, &image_data, platform, true) {
+        match crate::hdr::encode_exr(w, h, &rgba) {
+            Ok(exr) => return write_unique(&texture_dir, &format!("{}.exr", common::file_stem(&name, fallback)), &exr, "EXR texture", pb),
+            Err(e) => pb.println(format!("    Failed to encode EXR texture '{}': {}", name, e)),
+        }
+    }
     if let Some(rgba_data) = decompress_unity_texture(val, &image_data, version, platform, true) {
         let png = match encode_png(&rgba_data, width, height) {
             Ok(png) => png,
@@ -384,11 +411,6 @@ fn extract_texture2d(
             }
         };
         let filename = format!("{}.png", common::file_stem(&name, fallback));
-        let texture_dir = if by_file {
-            output_dir.to_path_buf()
-        } else {
-            output_dir.join("Texture2D")
-        };
         write_unique(&texture_dir, &filename, &png, "PNG texture", pb)
     } else {
         pb.println(format!("    Failed to decompress texture '{}' (format={})", name, format));
@@ -480,27 +502,39 @@ fn extract_videoclip(
     write_unique(&video_dir, &filename, &video_data, "video", pb)
 }
 
-fn extract_shader(val: &UnityValue, output_dir: &Path, by_file: bool, pb: &Log, fallback: &str) -> bool {
-    let name = match val.get("m_Name") {
-        Some(UnityValue::String(s)) if !s.is_empty() => s.clone(),
-        _ => "shader".to_string(),
-    };
-    let content = match val.get("m_Script") {
-        Some(UnityValue::String(s)) => Some(s.as_bytes().to_vec()),
-        Some(UnityValue::Bytes(b)) => Some(b.clone()),
-        _ => None,
-    };
-    if let Some(data) = content {
-        let filename = format!("{}.shader", common::file_stem(&name, fallback));
-        let shader_dir = if by_file {
-            output_dir.to_path_buf()
-        } else {
-            output_dir.join("Shader")
-        };
-        write_unique(&shader_dir, &filename, &data, "Shader", pb)
+fn extract_shader(val: &UnityValue, version: &crate::UnityVersion, output_dir: &Path, by_file: bool, pb: &Log, fallback: &str) -> bool {
+    let name = crate::shader::shader_name(val).unwrap_or_else(|| "shader".to_string());
+    let Some(text) = crate::shader::shader_text(val, version) else { return false };
+    let filename = format!("{}.shader", common::file_stem(&name, fallback));
+    let shader_dir = if by_file {
+        output_dir.to_path_buf()
     } else {
-        false
+        output_dir.join("Shader")
+    };
+    write_unique(&shader_dir, &filename, text.as_bytes(), "Shader", pb)
+}
+
+fn extract_anim(val: &UnityValue, names: &crate::anim::ClipNames, version: &crate::UnityVersion, asset_manager: &AssetManager, asset_name: &str, output_dir: &Path, by_file: bool, pb: &Log, fallback: &str) -> bool {
+    let Some(text) = crate::anim::anim_yaml(val, names, version) else { return false };
+    let name = val.get("m_Name").and_then(|v| v.as_str()).unwrap_or("");
+    let filename = format!("{}.anim", common::file_stem(name, fallback));
+    let anim_dir = if by_file {
+        output_dir.to_path_buf()
+    } else {
+        output_dir.join("AnimationClip")
+    };
+    let written = match write_unique_file(&anim_dir, &filename, text.as_bytes()) {
+        Ok(path) => path.unwrap_or_else(|| anim_dir.join(&filename)),
+        Err(e) => {
+            pb.println(format!("    Failed to write AnimationClip '{}': {}", anim_dir.join(&filename).display(), e));
+            return false;
+        }
+    };
+    let refs = crate::anim::pptr_references(val, version, asset_manager, asset_name);
+    if !refs.is_empty() {
+        let _ = std::fs::write(written.with_extension("pptr.txt"), refs.join("\n") + "\n");
     }
+    true
 }
 
 fn dump_asset_as_json(

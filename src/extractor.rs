@@ -556,7 +556,7 @@ fn decode_texture(width: usize, height: usize, format: i32, image_data: &[u8], v
     }
 }
 
-fn switch_gobs_per_block(platform: i32, value: &UnityValue) -> Option<usize> {
+pub(crate) fn switch_gobs_per_block(platform: i32, value: &UnityValue) -> Option<usize> {
     if platform != SWITCH_PLATFORM {
         return None;
     }

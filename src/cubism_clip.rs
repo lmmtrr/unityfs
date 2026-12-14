@@ -2,14 +2,14 @@ use std::collections::{BTreeMap, HashMap};
 use crate::assets::AssetManager;
 use crate::value::UnityValue;
 
-struct Key {
-    time: f32,
-    value: f32,
-    in_slope: f32,
-    out_slope: f32,
+pub(crate) struct Key {
+    pub(crate) time: f32,
+    pub(crate) value: f32,
+    pub(crate) in_slope: f32,
+    pub(crate) out_slope: f32,
 }
 
-fn num(value: Option<&UnityValue>) -> Option<f32> {
+pub(crate) fn num(value: Option<&UnityValue>) -> Option<f32> {
     match value? {
         UnityValue::Float(f) => Some(*f),
         UnityValue::Double(d) => Some(*d as f32),
@@ -18,14 +18,14 @@ fn num(value: Option<&UnityValue>) -> Option<f32> {
     }
 }
 
-fn floats(value: Option<&UnityValue>) -> Vec<f32> {
+pub(crate) fn floats(value: Option<&UnityValue>) -> Vec<f32> {
     match value {
         Some(UnityValue::Array(items)) => items.iter().filter_map(|v| num(Some(v))).collect(),
         _ => Vec::new(),
     }
 }
 
-fn words(value: Option<&UnityValue>) -> Vec<u32> {
+pub(crate) fn words(value: Option<&UnityValue>) -> Vec<u32> {
     match value {
         Some(UnityValue::Array(items)) => items.iter().filter_map(|v| v.as_i64().map(|w| w as u32)).collect(),
         _ => Vec::new(),
@@ -101,7 +101,7 @@ fn binding_dimension(binding: &UnityValue) -> usize {
     }
 }
 
-fn streamed_keys(data: &[u32], curves: &mut BTreeMap<usize, Vec<Key>>) {
+pub(crate) fn streamed_keys(data: &[u32], curves: &mut BTreeMap<usize, Vec<Key>>) {
     let mut open: HashMap<usize, [f32; 4]> = HashMap::new();
     let mut i = 0;
     while i + 2 <= data.len() {
@@ -131,7 +131,7 @@ fn streamed_keys(data: &[u32], curves: &mut BTreeMap<usize, Vec<Key>>) {
     }
 }
 
-fn dense_keys(dense: &UnityValue, offset: usize, curves: &mut BTreeMap<usize, Vec<Key>>) {
+pub(crate) fn dense_keys(dense: &UnityValue, offset: usize, curves: &mut BTreeMap<usize, Vec<Key>>) {
     let count = num(dense.get("m_CurveCount")).unwrap_or(0.0) as usize;
     let frames = num(dense.get("m_FrameCount")).unwrap_or(0.0) as usize;
     let rate = num(dense.get("m_SampleRate")).filter(|r| *r > 0.0).unwrap_or(30.0);

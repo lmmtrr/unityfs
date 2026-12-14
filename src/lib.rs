@@ -18,6 +18,10 @@ mod cubism_clip;
 pub mod metadata;
 pub mod spine_variant;
 pub mod fsb5;
+pub mod shader;
+pub mod hdr;
+pub mod anim;
+pub mod managed;
 pub mod unitycn;
 pub mod container;
 
