@@ -165,7 +165,7 @@ pub fn reserve_unique_file(dir: &Path, filename: &str) -> std::io::Result<PathBu
     create_unique(dir, filename, None).map(|p| p.unwrap_or_else(|| dir.join(filename)))
 }
 
-fn encode_png(rgba: &[u8], width: usize, height: usize) -> Result<Vec<u8>, image::ImageError> {
+pub fn encode_png(rgba: &[u8], width: usize, height: usize) -> Result<Vec<u8>, image::ImageError> {
     let mut png = Vec::new();
     let encoder = image::codecs::png::PngEncoder::new_with_quality(&mut png, image::codecs::png::CompressionType::Fast, image::codecs::png::FilterType::Adaptive);
     image::ImageEncoder::write_image(encoder, rgba, width as u32, height as u32, image::ExtendedColorType::Rgba8)?;
