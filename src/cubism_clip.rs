@@ -240,6 +240,8 @@ pub(crate) fn motion3_json(clip: &UnityValue, targets: &HashMap<u32, String>, as
             "Duration": duration,
             "Fps": fps,
             "Loop": looped,
+            "FadeInTime": 0.0,
+            "FadeOutTime": 0.0,
             "AreBeziersRestricted": true,
             "CurveCount": json_curves.len(),
             "TotalSegmentCount": segment_total,
@@ -305,6 +307,8 @@ mod tests {
         }
         let json: serde_json::Value = serde_json::from_slice(&motion3_json(&clip, &targets, &AssetManager::new(), "a").unwrap()).unwrap();
         assert_eq!(json["Meta"]["Loop"], true);
+        assert_eq!(json["Meta"]["FadeInTime"], 0.0);
+        assert_eq!(json["Meta"]["FadeOutTime"], 0.0);
         assert_eq!(json["Meta"]["CurveCount"], 2);
         assert_eq!(json["Meta"]["TotalSegmentCount"], 4);
         assert_eq!(json["Meta"]["TotalPointCount"], 6);
