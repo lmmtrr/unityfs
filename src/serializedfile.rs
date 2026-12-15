@@ -1,5 +1,6 @@
 use crate::reader::{Reader, Endian};
 use crate::unity_version::UnityVersion;
+use crate::version_detect::{self, VersionOrigin};
 use crate::objectreader::ObjectReader;
 
 #[allow(non_snake_case)]
@@ -21,6 +22,7 @@ pub struct TypeTreeNode {
 #[derive(Clone, Debug)]
 pub struct SerializedType {
     pub class_id: i32,
+    pub hash: [u8; 16],
     pub nodes: std::sync::Arc<[TypeTreeNode]>,
 }
 
@@ -44,6 +46,7 @@ pub struct SerializedFile {
     pub version: u32,
     pub endian: Endian,
     pub unity_version: UnityVersion,
+    pub version_origin: VersionOrigin,
     pub target_platform: i32,
     pub enable_type_tree: bool,
     pub types: Vec<SerializedType>,
@@ -113,13 +116,10 @@ impl SerializedFile {
         let _head_dump = reader.read_bytes(64);
         reader.pos = head_pos;
         let mut unity_version = unity_version_str.parse::<UnityVersion>().unwrap_or_default();
+        let mut version_origin = VersionOrigin::File;
         if unity_version.is_empty() && !reader.unity_version.is_empty() {
             unity_version = reader.unity_version.clone();
         }
-        if unity_version.is_empty() {
-            unity_version = UnityVersion::guess_from_format(version);
-        }
-        reader.unity_version = unity_version.clone();
         let target_platform = if version >= 8 {
             reader.read_i32()
         } else { 0 };
@@ -134,6 +134,17 @@ impl SerializedFile {
                 }
             }
         }
+        if unity_version.is_empty() {
+            let hashes: Vec<(i32, [u8; 16])> = types.iter().filter(|t| t.hash != [0; 16]).map(|t| (t.class_id, t.hash)).collect();
+            (unity_version, version_origin) = if let Some(assumed) = version_detect::assumed_version() {
+                (assumed, VersionOrigin::Assumed)
+            } else if let Some(found) = version_detect::detect(&hashes, version) {
+                (found.version, VersionOrigin::Detected)
+            } else {
+                (UnityVersion::guess_from_format(version), VersionOrigin::Guessed)
+            };
+        }
+        reader.unity_version = unity_version.clone();
         let big_id_enabled = if version >= 7 && version < 14 { reader.read_i32() } else { 0 };
         let object_count = reader.read_i32();
         let mut objects = Vec::new();
@@ -204,6 +215,7 @@ impl SerializedFile {
             version,
             endian,
             unity_version,
+            version_origin,
             target_platform,
             enable_type_tree,
             types,
@@ -226,6 +238,7 @@ impl SerializedFile {
             reader.read_u8();
         }
         let mut script_type_index = -1i16;
+        let mut hash = [0u8; 16];
         if version >= 17 {
             script_type_index = reader.read_i16();
         }
@@ -233,7 +246,7 @@ impl SerializedFile {
             if (is_ref_type && script_type_index >= 0) || (version < 16 && class_id < 0) || (version >= 16 && class_id == 114) {
                 reader.read_bytes(16);
             }
-            reader.read_bytes(16);
+            hash = reader.read_bytes(16).try_into().unwrap_or_default();
         }
         let mut nodes = Vec::new();
         let mut ref_type_info = None;
@@ -255,7 +268,7 @@ impl SerializedFile {
                 }
             }
         }
-        (SerializedType { class_id, nodes: nodes.into() }, ref_type_info)
+        (SerializedType { class_id, hash, nodes: nodes.into() }, ref_type_info)
     }
 
     fn read_type_tree_recursive(reader: &mut Reader, version: u32, level: i8) -> Vec<TypeTreeNode> {
@@ -441,7 +454,7 @@ impl SerializedFile {
             reader.read_i8();
         }
         let mut obj = ObjectReader::new(path_id, class_id, byte_start, byte_size, None, version);
-        obj.serialized_type = Some(SerializedType { class_id, nodes });
+        obj.serialized_type = Some(SerializedType { class_id, hash: [0; 16], nodes });
         obj
     }
 }

@@ -1,4 +1,5 @@
 pub mod unity_version;
+pub mod version_detect;
 pub mod reader;
 pub mod value;
 pub mod typetree;

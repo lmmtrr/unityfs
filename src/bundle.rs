@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use crate::reader::{ByteSource, Endian, Reader};
-use crate::unity_version::UnityVersion;
+use crate::unity_version::{UnityVersion, UnityVersionType};
 use crate::unitycn::Decryptor;
 
 pub struct Bundle {
@@ -51,6 +51,12 @@ impl BundleNode {
     }
 }
 
+fn layout_candidates(version: u32) -> Vec<(u16, u16, u16)> {
+    let common: &[(u16, u16, u16)] = if version >= 7 { &[(2020, 3, 34), (2020, 3, 0)] } else { &[(2019, 4, 0), (2019, 4, 15), (2020, 3, 34)] };
+    let assumed = crate::version_detect::assumed_version().map(|v| (v.major(), v.minor(), v.patch()));
+    assumed.into_iter().chain(common.iter().copied()).collect()
+}
+
 pub struct BundleFile {
     pub source: ByteSource,
     pub engine_version: UnityVersion,
@@ -75,18 +81,43 @@ impl BundleFile {
         let version = reader.read_u32();
         let _version_player = reader.read_string_null();
         let engine_version_str = reader.read_string_null();
-        let mut engine_version = engine_version_str.parse::<UnityVersion>().unwrap_or_default();
-        if engine_version.is_empty() {
-            engine_version = UnityVersion::new(2020, 3, 34, crate::unity_version::UnityVersionType::Final, 1);
-        }
+        let engine_version = engine_version_str.parse::<UnityVersion>().unwrap_or_default();
         if signature != "UnityFS" && version != 6 {
             return Self::open_web_raw(source, reader, signature == "UnityWeb", version, engine_version);
         }
+        if !engine_version.is_empty() {
+            return Self::open_blocks(source, reader, signature != "UnityFS", version, engine_version);
+        }
+        let mut error: Option<String> = None;
+        for (major, minor, patch) in layout_candidates(version) {
+            let attempt = Reader { data: source.clone(), pos: reader.pos, endian: Endian::Big, unity_version: UnityVersion::default() };
+            let layout = UnityVersion::new(major, minor, patch, UnityVersionType::Final, 1);
+            match Self::open_blocks(source.clone(), attempt, signature != "UnityFS", version, layout) {
+                Ok(mut bundle) if bundle.is_consistent() => {
+                    bundle.engine_version = UnityVersion::default();
+                    return Ok(bundle);
+                }
+                Ok(_) => {
+                    error.get_or_insert_with(|| "Invalid bundle node table".to_string());
+                }
+                Err(e) if error.is_none() || crate::unitycn::is_key_error(&e) => error = Some(e),
+                Err(_) => {}
+            }
+        }
+        Err(error.unwrap_or_default())
+    }
+
+    fn is_consistent(&self) -> bool {
+        let size: u64 = self.blocks.iter().map(|b| b.uncompressed_size as u64).sum();
+        !self.nodes.is_empty() && self.nodes.iter().all(|n| n.offset.checked_add(n.size).is_some_and(|end| end <= size))
+    }
+
+    fn open_blocks(source: ByteSource, mut reader: Reader, has_padding_byte: bool, version: u32, engine_version: UnityVersion) -> Result<Self, String> {
         let total_size = reader.read_i64();
         let compressed_size = reader.read_u32();
         let uncompressed_size = reader.read_u32();
         let flags = reader.read_u32();
-        if signature != "UnityFS" {
+        if has_padding_byte {
             reader.read_u8();
         }
         let is_old_dataflags = engine_version.major() < 2020
