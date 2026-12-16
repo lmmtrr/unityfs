@@ -128,6 +128,7 @@ impl SerializedFile {
         let mut types = Vec::new();
         if type_count > 0 && type_count < 100_000 {
             for i in 0..type_count {
+                if reader.pos >= reader.data.len() { break; }
                 let (typ, _) = Self::read_type(reader, version, enable_type_tree, false);
                 types.push(typ);
                 if i % 100 == 0 || i == type_count - 1 {
@@ -151,6 +152,7 @@ impl SerializedFile {
         if object_count > 0 && object_count < 1_000_000 {
             let mut local_fallback_cache = std::collections::HashMap::new();
             for _ in 0..object_count {
+                if reader.pos >= reader.data.len() { break; }
                 objects.push(Self::read_object_inner(reader, version, big_id_enabled, &types, data_offset as usize, &mut local_fallback_cache));
             }
         }
@@ -311,7 +313,9 @@ impl SerializedFile {
         let string_buffer_size = reader.read_i32();
         if node_count <= 0 || node_count > 100_000 { return Vec::new(); }
         let node_struct_size = if version >= 19 { 32 } else { 24 };
-        let base_pos = reader.pos + (node_count as usize * node_struct_size);
+        let nodes_size = node_count as usize * node_struct_size;
+        if nodes_size > reader.data.len().saturating_sub(reader.pos) { return Vec::new(); }
+        let base_pos = reader.pos + nodes_size;
         let mut raw_nodes = Vec::with_capacity(node_count as usize);
         for _ in 0..node_count {
             raw_nodes.push(Self::read_type_tree_node(reader, version));
@@ -469,4 +473,37 @@ struct RawTypeTreeNode {
     index: i32,
     meta_flag: i32,
     ref_hash: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(type_count: i32, node_count: i32, object_count: i32) -> SerializedFile {
+        let mut data = Vec::new();
+        for value in [0u32, 0, 17, 0] {
+            data.extend(value.to_be_bytes());
+        }
+        data.extend([1, 0, 0, 0]);
+        data.extend(b"2019.4.0f1\0");
+        data.extend(19i32.to_be_bytes());
+        data.push(1);
+        data.extend(type_count.to_be_bytes());
+        if type_count > 0 {
+            data.extend(49i32.to_be_bytes());
+            data.extend([0; 19]);
+            data.extend(node_count.to_be_bytes());
+            data.extend(0i32.to_be_bytes());
+        }
+        data.extend(object_count.to_be_bytes());
+        SerializedFile::read(&mut Reader::new(data, UnityVersion::default()))
+    }
+
+    #[test]
+    fn counts_past_the_end_are_ignored() {
+        assert!(read(0, 0, 999_999).objects.is_empty());
+        let file = read(99_999, 100_000, 0);
+        assert_eq!(file.types.len(), 2);
+        assert!(file.types.iter().all(|t| t.nodes.is_empty()));
+    }
 }

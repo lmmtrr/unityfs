@@ -218,6 +218,11 @@ impl<'a> TypeTreeReader<'a> {
         }
         *index += 1;
         let element_node_start = *index;
+        if element_node_start >= end {
+            *index = end - 1;
+            self.reader.pos = self.obj_end.min(self.reader.data.len());
+            return UnityValue::Null;
+        }
         if nodes[element_node_start].m_Type == "string" && size > 0 {
             let peek_pos = self.reader.pos;
             if peek_pos + 4 <= self.reader.data.len() {
@@ -588,6 +593,11 @@ impl<'a> TypeTreeReader<'a> {
         }
         *index += 1;
         let element_node_start = *index;
+        if element_node_start >= end {
+            *index = end - 1;
+            self.reader.pos = self.obj_end.min(self.reader.data.len());
+            return;
+        }
         if nodes[element_node_start].m_Type == "string" && size > 0 {
             let peek_pos = self.reader.pos;
             if peek_pos + 4 <= self.reader.data.len() {
