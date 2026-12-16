@@ -4,6 +4,8 @@ use crate::reader::{ByteSource, Endian, Reader};
 use crate::unity_version::{UnityVersion, UnityVersionType};
 use crate::unitycn::Decryptor;
 
+const LZ4_MAX_RATIO: usize = 255;
+
 pub struct Bundle {
     pub engine_version: UnityVersion,
     pub files: Vec<BundleEntry>,
@@ -254,7 +256,8 @@ impl BundleFile {
     fn read_range_with(&self, offset: u64, len: u64, cache: bool) -> Result<Vec<u8>, String> {
         let total = self.blocks.last().map_or(0, |b| b.uncompressed_offset + b.uncompressed_size as u64);
         let end = offset.checked_add(len).filter(|&e| e <= total).ok_or_else(|| format!("range {}+{} out of bundle data", offset, len))?;
-        let mut out = Vec::with_capacity(len as usize);
+        let mut out = Vec::new();
+        reserve(&mut out, len)?;
         let first = self.blocks.partition_point(|b| b.uncompressed_offset + b.uncompressed_size as u64 <= offset);
         for i in first..self.blocks.len() {
             let b = self.blocks[i];
@@ -285,6 +288,7 @@ impl BundleFile {
         }
         let start = b.compressed_offset as usize;
         let raw = self.source.get(start..start + b.compressed_size as usize).ok_or_else(|| format!("block {} out of bundle data", index))?;
+        check_lz4_size(raw, b.uncompressed_size as usize).map_err(|e| format!("block {}: {}", index, e))?;
         let at = out.len();
         out.resize(at + b.uncompressed_size as usize, 0);
         match lz4_flex::decompress_into(raw, &mut out[at..]) {
@@ -321,12 +325,29 @@ fn decrypt_and_decompress(decryptor: Option<&Decryptor>, data: &[u8], flags: u16
     }
 }
 
+fn reserve(out: &mut Vec<u8>, size: u64) -> Result<(), String> {
+    usize::try_from(size)
+        .ok()
+        .and_then(|size| out.try_reserve_exact(size).ok())
+        .ok_or_else(|| format!("cannot allocate {} bytes", size))
+}
+
+fn check_lz4_size(data: &[u8], uncompressed_size: usize) -> Result<(), String> {
+    if uncompressed_size > data.len().saturating_mul(LZ4_MAX_RATIO) {
+        return Err(format!("LZ4: declared size is impossible (compressed={}, uncompressed={})", data.len(), uncompressed_size));
+    }
+    Ok(())
+}
+
 pub fn decompress_block(data: &[u8], flags: u16, uncompressed_size: usize) -> Result<Vec<u8>, String> {
     match flags & 0x3F {
         0 => Ok(data.to_vec()),
         1 => decompress_lzma(data, uncompressed_size),
-        2 | 3 => lz4_flex::decompress(data, uncompressed_size)
-            .map_err(|e| format!("LZ4: {} (compressed={}, uncompressed={})", e, data.len(), uncompressed_size)),
+        2 | 3 => {
+            check_lz4_size(data, uncompressed_size)?;
+            lz4_flex::decompress(data, uncompressed_size)
+                .map_err(|e| format!("LZ4: {} (compressed={}, uncompressed={})", e, data.len(), uncompressed_size))
+        }
         c => Err(format!("unsupported compression type {}", c)),
     }
 }
@@ -339,8 +360,67 @@ fn decompress_lzma(data: &[u8], uncompressed_size: usize) -> Result<Vec<u8>, Str
         unpacked_size: lzma_rs::decompress::UnpackedSize::UseProvided(Some(uncompressed_size as u64)),
         ..Default::default()
     };
-    let mut out = Vec::with_capacity(uncompressed_size);
+    let mut out = Vec::new();
+    reserve(&mut out, uncompressed_size as u64).map_err(|e| format!("LZMA: {}", e))?;
     lzma_rs::lzma_decompress_with_options(&mut &data[..], &mut out, &opts)
         .map_err(|e| format!("LZMA: {}", e))?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bundle(blocks: &[(u32, u16, &[u8])], node_size: u64) -> BundleFile {
+        let mut info = vec![0; 16];
+        info.extend((blocks.len() as i32).to_be_bytes());
+        for (uncompressed_size, flags, data) in blocks {
+            info.extend(uncompressed_size.to_be_bytes());
+            info.extend((data.len() as u32).to_be_bytes());
+            info.extend(flags.to_be_bytes());
+        }
+        info.extend(1i32.to_be_bytes());
+        info.extend(0i64.to_be_bytes());
+        info.extend(node_size.to_be_bytes());
+        info.extend(0u32.to_be_bytes());
+        info.extend(b"a\0");
+        let mut file = b"UnityFS\0".to_vec();
+        file.extend(6u32.to_be_bytes());
+        file.extend(b"5.x.x\x002019.4.0f1\0");
+        file.extend(0i64.to_be_bytes());
+        file.extend((info.len() as u32).to_be_bytes());
+        file.extend((info.len() as u32).to_be_bytes());
+        file.extend(0u32.to_be_bytes());
+        file.extend(info);
+        for (_, _, data) in blocks {
+            file.extend(*data);
+        }
+        BundleFile::open(file.into()).unwrap()
+    }
+
+    #[test]
+    fn reads_stored_and_lz4_blocks() {
+        let plain = vec![7; 100_000];
+        let packed = lz4_flex::compress(&plain);
+        let bundle = bundle(&[(3, 0, b"abc"), (plain.len() as u32, 3, &packed)], 3 + plain.len() as u64);
+        let expected = [b"abc".as_slice(), &plain].concat();
+        assert_eq!(bundle.read_node(0).unwrap(), expected);
+        assert_eq!(bundle.read_node_range(0, 0, u64::MAX).unwrap(), expected);
+    }
+
+    #[test]
+    fn huge_declared_node_is_an_error() {
+        let blocks = vec![(u32::MAX, 0, [].as_slice()); 100_000];
+        let size = blocks.len() as u64 * u32::MAX as u64;
+        let bundle = bundle(&blocks, size);
+        assert!(bundle.read_node(0).is_err());
+        assert!(bundle.read_node_range(0, 0, size).is_err());
+    }
+
+    #[test]
+    fn impossible_lz4_size_is_an_error() {
+        let bundle = bundle(&[(100_000, 3, &[0; 4])], 100_000);
+        assert!(bundle.read_node(0).unwrap_err().contains("declared size is impossible"));
+        assert!(bundle.read_node_range(0, 0, 10).unwrap_err().contains("declared size is impossible"));
+    }
 }
