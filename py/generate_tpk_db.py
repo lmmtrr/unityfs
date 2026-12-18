@@ -47,11 +47,6 @@ def flatten_tree(node, nodes_list):
     byte_size = node.m_ByteSize
     meta_flag = node.m_MetaFlag
     is_array = getattr(node, "m_IsArray", False)
-    if name_str == "offset" and (
-        type_str in ("unsigned int", "int", "UInt32") or byte_size == 4
-    ):
-        type_str = "UInt64"
-        byte_size = 8
     nodes_list.append((level, is_array, byte_size, meta_flag, type_str, name_str))
     for child in getattr(node, "m_Children", []):
         flatten_tree(child, nodes_list)
