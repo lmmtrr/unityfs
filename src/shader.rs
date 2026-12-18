@@ -62,6 +62,33 @@ pub fn shader_text(value: &UnityValue, version: &UnityVersion) -> Option<String>
     script
 }
 
+const GL_PLATFORMS: [i64; 4] = [0, 5, 9, 15];
+const DISCARD_SCAN_LIMIT: usize = 64 << 20;
+
+pub fn source_discards(value: &UnityValue) -> bool {
+    let has_discard = |data: Vec<u8>| data.windows(7).any(|w| w == b"discard");
+    if let Some(blob) = bytes(value.get("m_SubProgramBlob")).filter(|b| !b.is_empty()) {
+        let size = num(value.get("decompressedSize")) as usize;
+        return size <= DISCARD_SCAN_LIMIT && decompress(&blob, size).is_some_and(has_discard);
+    }
+    let blob = bytes(value.get("compressedBlob")).unwrap_or_default();
+    let [offsets, compressed, decompressed] = ["offsets", "compressedLengths", "decompressedLengths"].map(|key| nested(value.get(key)));
+    let mut budget = DISCARD_SCAN_LIMIT;
+    for (i, _) in arr(value.get("platforms")).iter().enumerate().filter(|(_, p)| GL_PLATFORMS.contains(&num(Some(p)))) {
+        let (Some(starts), Some(lens), Some(sizes)) = (offsets.get(i), compressed.get(i), decompressed.get(i)) else { continue };
+        for ((&start, &len), &size) in starts.iter().zip(lens).zip(sizes) {
+            let (start, size) = (start as usize, size as usize);
+            let Some(left) = budget.checked_sub(size) else { return false };
+            budget = left;
+            let data = start.checked_add(len as usize).and_then(|end| blob.get(start..end)).and_then(|data| decompress(data, size));
+            if data.is_some_and(has_discard) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn decompress(data: &[u8], size: usize) -> Option<Vec<u8>> {
     if data.len() == size {
         return Some(data.to_vec());
@@ -705,7 +732,11 @@ mod tests {
     }
 
     fn synthetic_shader() -> UnityValue {
-        let program = blob_entry(4, &["FOG_ON"], b"#version 300 es\nvoid main(){}\n");
+        shader_with_source(b"#version 300 es\nvoid main(){}\n")
+    }
+
+    fn shader_with_source(source: &[u8]) -> UnityValue {
+        let program = blob_entry(4, &["FOG_ON"], source);
         let mut table = Vec::new();
         table.extend_from_slice(&1u32.to_le_bytes());
         table.extend_from_slice(&0u32.to_le_bytes());
@@ -754,6 +785,12 @@ mod tests {
             ("decompressedLengths", UnityValue::Array(vec![u32s(&[table.len() as u32, program.len() as u32])])),
             ("compressedBlob", UnityValue::Bytes(blob)),
         ])
+    }
+
+    #[test]
+    fn finds_discard_in_compressed_gl_sources() {
+        assert!(source_discards(&shader_with_source(b"#version 300 es\nvoid main(){ if(a){discard;} }\n")));
+        assert!(!source_discards(&synthetic_shader()));
     }
 
     #[test]
