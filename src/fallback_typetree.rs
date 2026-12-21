@@ -50,7 +50,11 @@ pub fn get_fallback_nodes(class_id: i32, unity_version: &UnityVersion) -> Arc<[T
     nodes
 }
 
+const CUBEMAP: i32 = 89;
+const TEXTURE_2D: i32 = 28;
+
 fn get_fallback_nodes_uncached(class_id: i32, unity_version: &UnityVersion) -> Vec<TypeTreeNode> {
+    let class_id = if class_id == CUBEMAP { TEXTURE_2D } else { class_id };
     let val = version_value(unity_version);
     let mut oldest: Option<&'static [StaticTypeTreeNode]> = None;
     let mut nearest: Option<(u32, &'static [StaticTypeTreeNode])> = None;

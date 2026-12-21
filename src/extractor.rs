@@ -9,7 +9,7 @@ use crate::classes::TryFromUnityValue;
 
 const XBOX360_PLATFORM: i32 = 11;
 
-const SWITCH_PLATFORM: i32 = 38;
+pub(crate) const SWITCH_PLATFORM: i32 = 38;
 
 const SWITCH_GOB_WIDTH: usize = 4;
 
@@ -175,7 +175,7 @@ pub fn decode_bc6h(data: &[u8], width: usize, height: usize, pixels: &mut [u32],
     true
 }
 
-fn minimum_input_size(format: i32, width: usize, height: usize) -> Option<usize> {
+pub(crate) fn minimum_input_size(format: i32, width: usize, height: usize) -> Option<usize> {
     let pixels = |bytes: usize| width.saturating_mul(height).saturating_mul(bytes);
     let blocks = |block_width: usize, block_height: usize, bytes: usize| width.div_ceil(block_width).saturating_mul(height.div_ceil(block_height)).saturating_mul(bytes);
     Some(match format {

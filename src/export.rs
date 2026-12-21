@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::assets::AssetManager;
 use crate::classes::TryFromUnityValue;
 use crate::extractor::decompress_unity_texture;
+use crate::layers::{self, Layers};
 use crate::value::UnityValue;
 use crate::export_common::{self as common, PosePartData};
 
@@ -67,7 +68,7 @@ pub fn export_bundle_file(file_path: &Path, out_dir: &Path, options: &ExportOpti
                 continue;
             }
             let supported = match class_id {
-                28 | 49 | 83 | 48 | 128 | 152 | 329 | 114 | 213 | 74 => true,
+                28 | 49 | 83 | 48 | 128 | 152 | 329 | 114 | 213 | 74 | layers::CUBEMAP | layers::TEXTURE_3D | layers::TEXTURE_2D_ARRAY | layers::CUBEMAP_ARRAY => true,
                 1 | 4 | 21 | 115 => options.metadata,
                 _ => false,
             };
@@ -86,6 +87,7 @@ pub fn export_bundle_file(file_path: &Path, out_dir: &Path, options: &ExportOpti
             let fallback = format!("{}_{}", t_name.to_lowercase(), path_id);
             let success = match class_id {
                 28 => extract_texture2d(&unity_value, &sf.unity_version, sf.target_platform, &bundle_output_dir, &asset_manager, flat, options.hdr, pb, &fallback),
+                id if layers::is_layered(id) => extract_layers(id, &unity_value, sf, &bundle_output_dir, &asset_manager, flat, options.hdr, pb, &fallback),
                 49 => extract_text_asset(&unity_value, &bundle_output_dir, flat, pb, &fallback),
                 213 => extract_sprite(&unity_value, asset_name, &mut sprites, &bundle_output_dir, pb, &fallback),
                 83 => extract_audioclip(&unity_value, &bundle_output_dir, &asset_manager, asset_name, flat, pb, &fallback),
@@ -416,6 +418,48 @@ fn extract_texture2d(
         pb.println(format!("    Failed to decompress texture '{}' (format={})", name, format));
         false
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_layers(
+    class_id: i32,
+    val: &UnityValue,
+    sf: &crate::SerializedFile,
+    output_dir: &Path,
+    asset_manager: &AssetManager,
+    by_file: bool,
+    hdr: bool,
+    pb: &Log,
+    fallback: &str,
+) -> bool {
+    let name = val.get("m_Name").and_then(UnityValue::as_str).unwrap_or_default();
+    let dir = if by_file { output_dir.to_path_buf() } else { output_dir.join("Texture2D") };
+    let stem = common::file_stem(name, fallback);
+    if hdr && let Some(images) = layers::read_hdr_layers(class_id, val, asset_manager, &sf.unity_version, sf.target_platform) {
+        return write_layers(&images, &dir, &stem, "exr", "EXR texture", pb, |w, h, pixels| crate::hdr::encode_exr(w, h, pixels));
+    }
+    match layers::read_layers(class_id, val, asset_manager, &sf.unity_version, sf.target_platform) {
+        Some(images) => write_layers(&images, &dir, &stem, "png", "PNG texture", pb, |w, h, pixels| encode_png(pixels, w, h).map_err(|e| e.to_string())),
+        None => {
+            pb.println(format!("    Failed to decode texture '{}'", name));
+            false
+        }
+    }
+}
+
+fn write_layers<T: Copy + Default>(images: &Layers<T>, dir: &Path, stem: &str, ext: &str, what: &str, pb: &Log, encode: impl Fn(usize, usize, &[T]) -> Result<Vec<u8>, String>) -> bool {
+    let Some(sheet) = images.sheet() else { return false };
+    let write = |name: String, encoded: Result<Vec<u8>, String>| match encoded {
+        Ok(data) => write_unique(dir, &name, &data, what, pb),
+        Err(e) => {
+            pb.println(format!("    Failed to encode {} '{}': {}", what, name, e));
+            false
+        }
+    };
+    if sheet.shown == images.images.len() {
+        return write(format!("{}.{}", stem, ext), encode(sheet.width, sheet.height, &sheet.pixels));
+    }
+    images.images.iter().enumerate().fold(true, |ok, (i, image)| write(format!("{}_{}.{}", stem, i, ext), encode(images.width, images.height, image)) && ok)
 }
 
 fn extract_sprite(val: &UnityValue, asset_name: &str, sprites: &mut crate::classes::sprite::SpriteAtlases, output_dir: &Path, pb: &Log, fallback: &str) -> bool {
