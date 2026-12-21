@@ -171,14 +171,22 @@ fn ogg_crc(data: &[u8]) -> u32 {
     data.iter().fold(0u32, |crc, &b| (crc << 8) ^ TABLE[((crc >> 24) as u8 ^ b) as usize])
 }
 
-struct Ogg {
+pub struct Ogg {
     out: Vec<u8>,
     serial: u32,
     seq: u32,
 }
 
 impl Ogg {
-    fn packet(&mut self, data: &[u8], granule: i64, bos: bool, eos: bool) {
+    pub fn new(serial: u32) -> Self {
+        Self { out: Vec::new(), serial, seq: 0 }
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.out
+    }
+
+    pub fn packet(&mut self, data: &[u8], granule: i64, bos: bool, eos: bool) {
         let mut lacing = vec![255u8; data.len() / 255];
         lacing.push((data.len() % 255) as u8);
         let pages: Vec<&[u8]> = lacing.chunks(255).collect();
@@ -236,7 +244,7 @@ fn rebuild_vorbis(s: &Stream) -> Option<Vec<u8>> {
     let ident_header = lewton::header::read_header_ident(&ident).ok()?;
     let setup_header = lewton::header::read_header_setup(setup, channels, (8, 11)).ok()?;
     let packets = vorbis_packets(s.data);
-    let mut ogg = Ogg { out: Vec::new(), serial: s.vorbis_crc?, seq: 0 };
+    let mut ogg = Ogg::new(s.vorbis_crc?);
     ogg.packet(&ident, 0, true, false);
     ogg.packet(&comment, 0, false, false);
     ogg.packet(setup, 0, false, packets.is_empty());
@@ -250,7 +258,7 @@ fn rebuild_vorbis(s: &Stream) -> Option<Vec<u8>> {
         let pos = if last && s.samples > 0 { granule.min(s.samples as i64) } else { granule };
         ogg.packet(packet, pos, false, last);
     }
-    Some(ogg.out)
+    Some(ogg.into_bytes())
 }
 
 fn decode_fadpcm_frame(frame: &[u8]) -> [i16; FADPCM_SAMPLES] {
