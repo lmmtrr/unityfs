@@ -12,7 +12,7 @@ const SPRITE_ATLAS_CLASS_ID: i32 = 687078895;
 
 pub const PACKING_ROTATE_90: u32 = 4;
 
-type RenderDataKey = ([u32; 4], i64);
+pub type RenderDataKey = ([u32; 4], i64);
 
 type TextureRef = (String, i64);
 
@@ -131,6 +131,21 @@ impl SpriteMesh {
     }
 }
 
+pub struct SpriteShape {
+    pub positions: Vec<[f64; 2]>,
+    pub uvs: Option<Vec<[f64; 2]>>,
+    pub indices: Vec<usize>,
+}
+
+impl SpriteShape {
+    pub fn read(render_data: &UnityValue, version: &UnityVersion) -> Option<Self> {
+        let mesh = SpriteMesh::read(render_data, version)?;
+        let indices: Vec<usize> = mesh.submeshes.iter().flatten().flatten().copied().collect();
+        let uvs = mesh.textured_uvs().cloned();
+        (!indices.is_empty()).then(|| Self { positions: mesh.vertices.iter().map(|v| [v[0], v[1]]).collect(), uvs, indices })
+    }
+}
+
 struct LoadedAtlas {
     file: String,
     name: String,
@@ -222,7 +237,7 @@ fn float(value: &UnityValue, key: &str) -> f32 {
     }
 }
 
-fn render_data_key(key: &UnityValue) -> Option<RenderDataKey> {
+pub fn render_data_key(key: &UnityValue) -> Option<RenderDataKey> {
     let guid = key.get("first")?;
     let mut data = [0u32; 4];
     for (i, slot) in data.iter_mut().enumerate() {
