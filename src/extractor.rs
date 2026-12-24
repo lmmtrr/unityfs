@@ -1004,7 +1004,18 @@ fn spine_blend_json(spec: &SpineBlendTextures, written: &HashMap<ObjectKey, Path
     Some((format!("{}.blendtex", skeleton), serde_json::to_vec_pretty(&modes).ok()?))
 }
 
-fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, on_progress: &mut dyn FnMut(usize, usize)) -> Result<Vec<PathBuf>, String> {
+fn unnamed_moc_stem(texts: &[(ObjectKey, String, Vec<u8>)]) -> String {
+    let stems: Vec<&str> = texts.iter().filter_map(|(_, name, _)| name.strip_suffix(".model3.json")).collect();
+    match stems.as_slice() {
+        [stem] => stem.to_string(),
+        _ => "model".to_string(),
+    }
+}
+
+fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, wanted: Option<&HashSet<(String, i64)>>, on_progress: &mut dyn FnMut(usize, usize)) -> Result<Vec<PathBuf>, String> {
+    let is_wanted = |asset_name: &String, obj: &crate::objectreader::ObjectReader| {
+        !matches!(obj.class_id, 28 | 74 | 114) || wanted.is_none_or(|w| w.contains(&(asset_name.clone(), obj.path_id)))
+    };
     let mut extracted = ExtractedFiles::default();
     let mut pose_parts = Vec::new();
     let mut moc_stem = None;
@@ -1016,6 +1027,7 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, on_progr
     let mut skeleton_specs = Vec::new();
     let mut variant_specs = Vec::new();
     let mut texts = Vec::new();
+    let mut unnamed_mocs = Vec::new();
     let mut written = HashMap::new();
     let total = asset_manager
         .files
@@ -1025,7 +1037,7 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, on_progr
         .count();
     let mut done = 0;
     for (asset_name, sf) in &asset_manager.files {
-        for obj in &sf.objects {
+        for obj in sf.objects.iter().filter(|obj| is_wanted(asset_name, obj)) {
             let class_id = obj.class_id;
             if class_id == 74 {
                 clips.push((asset_name.as_str(), obj.path_id));
@@ -1049,7 +1061,12 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, on_progr
             }
             let name = match value.get("m_Name") {
                 Some(UnityValue::String(s)) if !s.is_empty() => s.clone(),
-                _ => continue,
+                _ => {
+                    if class_id == 114 && let Some((moc, _)) = common::monobehaviour_content(&value, &asset_manager, asset_name, obj).filter(|(data, _)| data.starts_with(b"MOC3")) {
+                        unnamed_mocs.push(moc);
+                    }
+                    continue;
+                }
             };
             let sanitized_base = sanitized_base_name(&name);
             if sanitized_base.is_empty() {
@@ -1112,6 +1129,11 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, on_progr
                 }
             }
         }
+    }
+    for moc in unnamed_mocs {
+        let stem = unnamed_moc_stem(&texts);
+        extracted.write(out_dir, &format!("{}.moc3", stem), &moc);
+        moc_stem = Some(stem);
     }
     let text_names = texts.iter().map(|(key, name, _)| (key.clone(), name.clone())).collect();
     let spine_names = reserve_spine_names(&asset_manager, &skeleton_specs, &atlas_specs, &text_names, &mut extracted, out_dir);
@@ -1219,22 +1241,23 @@ pub fn extract_unity_assets_with_resources<P: AsRef<Path>>(data: &[u8], name: &s
         let resource_name = resource_name.rsplit(['/', '\\']).next().unwrap_or(&resource_name).to_string();
         asset_manager.add_raw_file(resource_name, resource_data);
     }
-    extract_assets_internal(asset_manager, out_dir, &mut |_, _| {})
+    extract_assets_internal(asset_manager, out_dir, None, &mut |_, _| {})
 }
 
 pub fn extract_unity_assets_from_path<P: AsRef<Path>, Q: AsRef<Path>>(bundle_path: P, out_dir: Q) -> Result<Vec<PathBuf>, String> {
-    extract_unity_assets_from_path_with_progress(bundle_path, out_dir, &mut |_, _| {})
+    extract_unity_assets_from_path_with_progress(bundle_path, out_dir, None, &mut |_, _| {})
 }
 
 pub fn extract_unity_assets_from_path_with_progress<P: AsRef<Path>, Q: AsRef<Path>>(
     bundle_path: P,
     out_dir: Q,
+    wanted: Option<&HashSet<(String, i64)>>,
     on_progress: &mut dyn FnMut(usize, usize),
 ) -> Result<Vec<PathBuf>, String> {
     let out_dir = out_dir.as_ref();
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     let asset_manager = AssetManager::open_path(bundle_path).map_err(|e| format!("Failed to read file: {}", e))?;
-    extract_assets_internal(asset_manager, out_dir, on_progress)
+    extract_assets_internal(asset_manager, out_dir, wanted, on_progress)
 }
 
 
