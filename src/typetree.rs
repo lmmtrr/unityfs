@@ -508,6 +508,18 @@ impl<'a> TypeTreeReader<'a> {
         Some(total_size)
     }
 
+    pub fn seek_field(&mut self, nodes: &[TypeTreeNode], name: &str) -> bool {
+        let mut index = 1;
+        while index < nodes.len() {
+            if nodes[index].m_Level == 1 && nodes[index].m_Name == name {
+                return true;
+            }
+            self.skip_node(nodes, &mut index);
+            index += 1;
+        }
+        false
+    }
+
     fn skip_node(&mut self, nodes: &[TypeTreeNode], index: &mut usize) {
         let node = &nodes[*index];
         let align = (node.m_MetaFlag & 0x4000) != 0;

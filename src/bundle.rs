@@ -109,6 +109,15 @@ impl BundleFile {
         Err(error.unwrap_or_default())
     }
 
+    pub(crate) fn has_aligned_header(version: u32, engine_version: &UnityVersion) -> bool {
+        version >= 7 || (engine_version.major() == 2019 && *engine_version >= (2019, 4, 15))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_header(source: ByteSource, engine_version: UnityVersion) -> Self {
+        Self { source, engine_version, blocks: Vec::new(), nodes: Vec::new(), cache: Mutex::new(HashMap::new()), decryptor: None }
+    }
+
     fn is_consistent(&self) -> bool {
         let size: u64 = self.blocks.iter().map(|b| b.uncompressed_size as u64).sum();
         !self.nodes.is_empty() && self.nodes.iter().all(|n| n.offset.checked_add(n.size).is_some_and(|end| end <= size))
@@ -128,7 +137,7 @@ impl BundleFile {
             || (engine_version.major() == 2022 && engine_version < (2022, 1, 1));
         let encrypted = flags & (if is_old_dataflags { 0x200 } else { 0x1400 }) != 0;
         let decryptor = if encrypted { Some(Decryptor::read(&mut reader)?) } else { None };
-        if version >= 7 || (engine_version.major() == 2019 && engine_version >= (2019, 4, 15)) {
+        if Self::has_aligned_header(version, &engine_version) {
             reader.align(16);
         }
         let info_at_end = flags & 0x80 != 0;

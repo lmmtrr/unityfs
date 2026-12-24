@@ -234,7 +234,7 @@ impl SerializedFile {
         usize::try_from(count).ok().filter(|&n| n <= remaining).unwrap_or(0)
     }
 
-    fn read_type(reader: &mut Reader, version: u32, enable_type_tree: bool, is_ref_type: bool) -> (SerializedType, Option<(String, String, String)>) {
+    pub(crate) fn read_type(reader: &mut Reader, version: u32, enable_type_tree: bool, is_ref_type: bool) -> (SerializedType, Option<(String, String, String)>) {
         let class_id = reader.read_i32();
         if version >= 16 {
             reader.read_u8();

@@ -6,8 +6,11 @@ use crate::container::FileKind;
 use crate::objectreader::ObjectReader;
 use crate::reader::{ByteSource, Endian, Reader};
 use crate::serializedfile::SerializedFile;
+use crate::typetree::TypeTreeReader;
 use crate::unity_version::UnityVersion;
 use crate::value::UnityValue;
+
+const ARRAY_LEN_PROBE: usize = 16 << 10;
 
 pub struct Metadata {
     source: Source,
@@ -148,6 +151,31 @@ impl Metadata {
         let local = ObjectReader { byte_start: 0, byte_size: bytes.len(), serialized_type: obj.serialized_type.clone(), ..*obj };
         let mut r = Reader { data: ByteSource::Heap(bytes.into()), pos: 0, endian: sf.endian, unity_version: sf.unity_version.clone() };
         local.read_typetree(&mut r, &sf.ref_types)
+    }
+
+    pub fn read_value(&self, entry: &MetadataFile, obj: &ObjectReader) -> Option<UnityValue> {
+        self.read_object(entry, obj, obj.byte_size).ok()
+    }
+
+    pub fn array_len(&self, entry: &MetadataFile, obj: &ObjectReader, field: &str) -> Option<u32> {
+        let sf = &entry.file;
+        let nodes = &obj.serialized_type.as_ref()?.nodes;
+        let mut len = obj.byte_size.min(ARRAY_LEN_PROBE);
+        loop {
+            let bytes = self.read_range(entry, obj.byte_start as u64, len as u64).ok()?;
+            let available = bytes.len();
+            let mut reader = Reader { data: ByteSource::Heap(bytes.into()), pos: 0, endian: sf.endian, unity_version: sf.unity_version.clone() };
+            if !TypeTreeReader::new(&mut reader, obj.byte_size, &sf.ref_types, obj.class_id).seek_field(nodes, field) {
+                return None;
+            }
+            if reader.pos + 4 <= available {
+                return Some(reader.read_u32());
+            }
+            if len >= obj.byte_size || available < len {
+                return None;
+            }
+            len = len.saturating_mul(4).max(reader.pos.saturating_add(ARRAY_LEN_PROBE)).min(obj.byte_size);
+        }
     }
 
     pub fn object_name(&self, entry: &MetadataFile, obj: &ObjectReader) -> Option<String> {

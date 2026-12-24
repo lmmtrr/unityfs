@@ -463,14 +463,7 @@ fn merge(components: &[&[Key]]) -> Vec<VecKey> {
         .collect()
 }
 
-fn muscle_curves(clip: &UnityValue, names: &ClipNames, version: &UnityVersion, out: &mut Vec<Curve>, pptrs: &mut Vec<PPtrCurve>) {
-    let Some(UnityValue::Array(bindings)) = clip.get("m_ClipBindingConstant").and_then(|c| c.get("genericBindings")) else { return };
-    let mapping: Vec<Option<(i32, i64)>> = match clip.get("m_ClipBindingConstant").and_then(|c| c.get("pptrCurveMapping")) {
-        Some(UnityValue::Array(items)) => items.iter().map(|v| pptr(Some(v))).collect(),
-        _ => Vec::new(),
-    };
-    let Some(muscle) = clip.get("m_MuscleClip") else { return };
-    let Some(inner) = muscle.get("m_Clip") else { return };
+fn clip_curves(inner: &UnityValue, start: f32, stop: f32) -> BTreeMap<usize, Vec<Key>> {
     let data = inner.get("data").filter(|d| d.get("m_StreamedClip").is_some() || d.get("m_DenseClip").is_some()).unwrap_or(inner);
     let streamed_count = data.get("m_StreamedClip").and_then(|s| num(s.get("curveCount"))).unwrap_or(0.0) as usize;
     let dense = data.get("m_DenseClip");
@@ -483,8 +476,6 @@ fn muscle_curves(clip: &UnityValue, names: &ClipNames, version: &UnityVersion, o
     if let Some(dense) = dense {
         dense_keys(dense, streamed_count, &mut curves);
     }
-    let start = num(muscle.get("m_StartTime")).unwrap_or(0.0);
-    let stop = num(muscle.get("m_StopTime")).unwrap_or(start);
     for (i, value) in floats(data.get("m_ConstantClip").and_then(|c| c.get("data"))).into_iter().enumerate() {
         let mut keys = vec![Key { time: start, value, in_slope: 0.0, out_slope: 0.0 }];
         if stop > start {
@@ -492,6 +483,20 @@ fn muscle_curves(clip: &UnityValue, names: &ClipNames, version: &UnityVersion, o
         }
         curves.insert(streamed_count + dense_count + i, keys);
     }
+    curves
+}
+
+fn muscle_curves(clip: &UnityValue, names: &ClipNames, version: &UnityVersion, out: &mut Vec<Curve>, pptrs: &mut Vec<PPtrCurve>) {
+    let Some(UnityValue::Array(bindings)) = clip.get("m_ClipBindingConstant").and_then(|c| c.get("genericBindings")) else { return };
+    let mapping: Vec<Option<(i32, i64)>> = match clip.get("m_ClipBindingConstant").and_then(|c| c.get("pptrCurveMapping")) {
+        Some(UnityValue::Array(items)) => items.iter().map(|v| pptr(Some(v))).collect(),
+        _ => Vec::new(),
+    };
+    let Some(muscle) = clip.get("m_MuscleClip") else { return };
+    let Some(inner) = muscle.get("m_Clip") else { return };
+    let start = num(muscle.get("m_StartTime")).unwrap_or(0.0);
+    let stop = num(muscle.get("m_StopTime")).unwrap_or(start);
+    let curves = clip_curves(inner, start, stop);
     let empty: Vec<Key> = Vec::new();
     let mut index = 0;
     for binding in bindings {
@@ -607,6 +612,76 @@ pub fn pptr_references(clip: &UnityValue, version: &UnityVersion, am: &AssetMana
         }
     }
     lines
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PositionRange {
+    pub path: u32,
+    pub low: [f32; 3],
+    pub high: [f32; 3],
+}
+
+fn generic_bindings(clip: &UnityValue) -> &[UnityValue] {
+    match clip.get("m_ClipBindingConstant").and_then(|c| c.get("genericBindings")) {
+        Some(UnityValue::Array(bindings)) => bindings,
+        _ => &[],
+    }
+}
+
+fn binding_target(binding: &UnityValue) -> (i64, i64) {
+    let field = |name: &str| binding.get(name).and_then(|v| v.as_i64()).unwrap_or(0);
+    (field("typeID"), field("attribute"))
+}
+
+pub fn position_paths(clip: &UnityValue) -> Vec<u32> {
+    let mut paths: Vec<u32> = match clip.get("m_PositionCurves") {
+        Some(UnityValue::Array(curves)) => curves.iter().filter_map(|c| c.get("path").and_then(|p| p.as_str())).map(|p| crc32fast::hash(p.as_bytes())).collect(),
+        _ => Vec::new(),
+    };
+    if paths.is_empty() {
+        let bindings = generic_bindings(clip).iter().filter(|b| binding_target(b) == (4, 1));
+        paths = bindings.map(|b| b.get("path").and_then(|v| v.as_i64()).unwrap_or(0) as u32).collect();
+    }
+    paths.retain(|p| *p != 0);
+    paths.sort_unstable();
+    paths
+}
+
+pub fn position_ranges(clip: &UnityValue) -> Vec<PositionRange> {
+    let mut stored = Vec::new();
+    stored_curves(clip, &mut stored);
+    let mut out: Vec<PositionRange> = stored
+        .iter()
+        .filter(|c| c.kind == Kind::Position && !c.keys.is_empty())
+        .map(|c| {
+            let edge = |pick: fn(f32, f32) -> f32| std::array::from_fn(|i| c.keys.iter().map(|k| k.value[i]).reduce(pick).unwrap_or(0.0));
+            PositionRange { path: crc32fast::hash(c.path.as_bytes()), low: edge(f32::min), high: edge(f32::max) }
+        })
+        .collect();
+    let Some(inner) = clip.get("m_MuscleClip").and_then(|m| m.get("m_Clip")).filter(|_| out.is_empty()) else { return out };
+    let curves = clip_curves(inner, 0.0, 0.0);
+    let mut index = 0;
+    for binding in generic_bindings(clip) {
+        let target = binding_target(binding);
+        let base = index;
+        index += match target {
+            (4, 2) => 4,
+            (4, 1 | 3 | 4) => 3,
+            _ => 1,
+        };
+        if target != (4, 1) {
+            continue;
+        }
+        let edge = |i: usize, pick: fn(f32, f32) -> f32| curves.get(&(base + i)).and_then(|keys| keys.iter().map(|k| k.value).reduce(pick));
+        let (Some(low), Some(high)) = (vector3(|i| edge(i, f32::min)), vector3(|i| edge(i, f32::max))) else { continue };
+        out.push(PositionRange { path: binding.get("path").and_then(|v| v.as_i64()).unwrap_or(0) as u32, low, high });
+    }
+    out.retain(|p| p.path != 0);
+    out
+}
+
+fn vector3(at: impl Fn(usize) -> Option<f32>) -> Option<[f32; 3]> {
+    Some([at(0)?, at(1)?, at(2)?])
 }
 
 fn stored_curves(clip: &UnityValue, out: &mut Vec<Curve>) {
@@ -930,6 +1005,26 @@ mod tests {
         assert!(yaml.contains("      value: {fileID: 5}\n    attribute: icon\n    path: \n    classID: 114\n    script: {fileID: 99}\n"));
         let refs = pptr_references(&clip, &UnityVersion::empty(), &AssetManager::new(), "none");
         assert_eq!(refs, vec!["fileID: 5\t?\t\t", "fileID: 99\t?\t\t"]);
+    }
+
+    #[test]
+    fn position_ranges_cover_every_kind_of_curve() {
+        let float = UnityValue::Float;
+        let clip = map(vec![
+            ("m_ClipBindingConstant", map(vec![("genericBindings", UnityValue::Array(vec![binding(4, 5, 1, 0), binding(4, 5, 2, 0), binding(4, 6, 1, 0)]))])),
+            ("m_MuscleClip", map(vec![("m_Clip", map(vec![("data", map(vec![
+                ("m_StreamedClip", map(vec![("curveCount", UnityValue::UInt32(0)), ("data", UnityValue::Array(Vec::new()))])),
+                ("m_DenseClip", map(vec![
+                    ("m_CurveCount", UnityValue::UInt32(3)),
+                    ("m_FrameCount", UnityValue::Int32(2)),
+                    ("m_SampleArray", UnityValue::Array([1.0, 2.0, 3.0, -1.0, 4.0, 3.0].map(float).to_vec())),
+                ])),
+                ("m_ConstantClip", map(vec![("data", UnityValue::Array([0.0, 0.0, 0.0, 1.0, 7.0, 8.0, 9.0].map(float).to_vec()))])),
+            ]))]))])),
+        ]);
+        let found: Vec<_> = position_ranges(&clip).into_iter().map(|p| (p.path, p.low, p.high)).collect();
+        assert_eq!(found, [(5, [-1.0, 2.0, 3.0], [1.0, 4.0, 3.0]), (6, [7.0, 8.0, 9.0], [7.0, 8.0, 9.0])]);
+        assert_eq!(position_paths(&clip), [5, 6]);
     }
 
     #[test]

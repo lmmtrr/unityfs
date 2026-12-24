@@ -9,6 +9,7 @@ pub mod typetree_db;
 pub mod objectreader;
 pub mod math;
 pub mod bundle;
+pub mod clip_bundle;
 pub mod classes;
 pub mod common_string;
 pub mod assets;
