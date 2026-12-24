@@ -146,11 +146,33 @@ impl Metadata {
     }
 
     fn read_object(&self, entry: &MetadataFile, obj: &ObjectReader, len: usize) -> Result<UnityValue, String> {
-        let sf = &entry.file;
         let bytes = self.read_range(entry, obj.byte_start as u64, len as u64)?;
+        self.parse_object(entry, obj, &bytes.into(), &[])
+    }
+
+    pub fn object_bytes(&self, entry: &MetadataFile, obj: &ObjectReader) -> Result<ByteSource, String> {
+        self.read_range(entry, obj.byte_start as u64, obj.byte_size as u64).map(ByteSource::from)
+    }
+
+    pub fn parse_object(&self, entry: &MetadataFile, obj: &ObjectReader, bytes: &ByteSource, skip: &[&str]) -> Result<UnityValue, String> {
+        let sf = &entry.file;
         let local = ObjectReader { byte_start: 0, byte_size: bytes.len(), serialized_type: obj.serialized_type.clone(), ..*obj };
-        let mut r = Reader { data: ByteSource::Heap(bytes.into()), pos: 0, endian: sf.endian, unity_version: sf.unity_version.clone() };
-        local.read_typetree(&mut r, &sf.ref_types)
+        let mut r = Reader { data: bytes.clone(), pos: 0, endian: sf.endian, unity_version: sf.unity_version.clone() };
+        local.read_typetree_skipping(&mut r, &sf.ref_types, skip)
+    }
+
+    pub fn stored_bytes(&self, entry: &MetadataFile, offset: u64, len: u64) -> &[u8] {
+        match &self.source {
+            Source::Bundle(bundle) => &bundle.source[bundle.stored_range(bundle.nodes[entry.node].offset.saturating_add(offset), len)],
+            Source::File(data) => &data[(offset as usize).min(data.len())..(offset.saturating_add(len) as usize).min(data.len())],
+            Source::Entries(_) => &[],
+        }
+    }
+
+    pub fn forget_before(&self, entry: &MetadataFile, offset: u64) {
+        if let Source::Bundle(bundle) = &self.source {
+            bundle.forget_before(bundle.nodes[entry.node].offset.saturating_add(offset));
+        }
     }
 
     pub fn read_value(&self, entry: &MetadataFile, obj: &ObjectReader) -> Option<UnityValue> {

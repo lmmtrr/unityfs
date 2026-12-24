@@ -318,6 +318,22 @@ impl BundleFile {
         self.read_range(n.offset.saturating_add(offset), len)
     }
 
+    pub fn stored_range(&self, offset: u64, len: u64) -> std::ops::Range<usize> {
+        let end = offset.saturating_add(len);
+        let first = self.blocks.partition_point(|b| b.uncompressed_offset + b.uncompressed_size as u64 <= offset);
+        let last = self.blocks.partition_point(|b| b.uncompressed_offset < end);
+        if first >= last {
+            return 0..0;
+        }
+        let (first, last) = (self.blocks[first], self.blocks[last - 1]);
+        let at = |offset: u64| (offset as usize).min(self.source.len());
+        at(first.compressed_offset)..at(last.compressed_offset + last.compressed_size as u64)
+    }
+
+    pub fn forget_before(&self, offset: u64) {
+        self.cache.lock().unwrap().retain(|&i, _| self.blocks[i].uncompressed_offset + self.blocks[i].uncompressed_size as u64 > offset);
+    }
+
     pub fn clear_cache(&self) {
         self.cache.lock().unwrap().clear();
     }
