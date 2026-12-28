@@ -65,11 +65,51 @@ pub fn shader_text(value: &UnityValue, version: &UnityVersion) -> Option<String>
 const GL_PLATFORMS: [i64; 4] = [0, 5, 9, 15];
 const DISCARD_SCAN_LIMIT: usize = 64 << 20;
 
-pub fn source_discards(value: &UnityValue) -> bool {
-    let has_discard = |data: Vec<u8>| data.windows(7).any(|w| w == b"discard");
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Discards {
+    pub any: bool,
+    pub all: bool,
+}
+
+#[derive(Default)]
+struct FragmentCount {
+    total: usize,
+    discarding: usize,
+}
+
+impl FragmentCount {
+    fn add(&mut self, data: &[u8]) {
+        let positions = |word: &'static [u8]| data.windows(word.len()).enumerate().filter(move |(_, w)| *w == word).map(|(at, _)| at);
+        let starts: Vec<usize> = positions(b"#ifdef FRAGMENT").collect();
+        let found: Vec<usize> = positions(b"discard").collect();
+        if starts.is_empty() {
+            self.total += found.len().min(1);
+            self.discarding += found.len().min(1);
+        }
+        for (i, &start) in starts.iter().enumerate() {
+            let end = starts.get(i + 1).copied().unwrap_or(data.len());
+            self.total += 1;
+            self.discarding += usize::from(found.iter().any(|at| (start..end).contains(at)));
+        }
+    }
+
+    fn is_settled(&self) -> bool {
+        self.discarding > 0 && self.discarding < self.total
+    }
+
+    fn result(&self, is_complete: bool) -> Discards {
+        Discards { any: self.discarding > 0, all: is_complete && self.discarding > 0 && self.discarding == self.total }
+    }
+}
+
+pub fn source_discards(value: &UnityValue) -> Discards {
+    let mut count = FragmentCount::default();
     if let Some(blob) = bytes(value.get("m_SubProgramBlob")).filter(|b| !b.is_empty()) {
         let size = num(value.get("decompressedSize")) as usize;
-        return size <= DISCARD_SCAN_LIMIT && decompress(&blob, size).is_some_and(has_discard);
+        if size <= DISCARD_SCAN_LIMIT && let Some(data) = decompress(&blob, size) {
+            count.add(&data);
+        }
+        return count.result(true);
     }
     let blob = bytes(value.get("compressedBlob")).unwrap_or_default();
     let [offsets, compressed, decompressed] = ["offsets", "compressedLengths", "decompressedLengths"].map(|key| nested(value.get(key)));
@@ -78,15 +118,18 @@ pub fn source_discards(value: &UnityValue) -> bool {
         let (Some(starts), Some(lens), Some(sizes)) = (offsets.get(i), compressed.get(i), decompressed.get(i)) else { continue };
         for ((&start, &len), &size) in starts.iter().zip(lens).zip(sizes) {
             let (start, size) = (start as usize, size as usize);
-            let Some(left) = budget.checked_sub(size) else { return false };
+            let Some(left) = budget.checked_sub(size) else { return count.result(false) };
             budget = left;
             let data = start.checked_add(len as usize).and_then(|end| blob.get(start..end)).and_then(|data| decompress(data, size));
-            if data.is_some_and(has_discard) {
-                return true;
+            if let Some(data) = data {
+                count.add(&data);
+            }
+            if count.is_settled() {
+                return count.result(true);
             }
         }
     }
-    false
+    count.result(true)
 }
 
 fn decompress(data: &[u8], size: usize) -> Option<Vec<u8>> {
@@ -789,8 +832,18 @@ mod tests {
 
     #[test]
     fn finds_discard_in_compressed_gl_sources() {
-        assert!(source_discards(&shader_with_source(b"#version 300 es\nvoid main(){ if(a){discard;} }\n")));
-        assert!(!source_discards(&synthetic_shader()));
+        assert!(source_discards(&shader_with_source(b"#version 300 es\nvoid main(){ if(a){discard;} }\n")).any);
+        assert_eq!(source_discards(&synthetic_shader()), Discards::default());
+    }
+
+    #[test]
+    fn tells_shaders_that_always_discard_from_those_with_a_discarding_variant() {
+        const CUTS: &str = "#ifdef VERTEX\n#endif\n#ifdef FRAGMENT\nvoid main(){ if(a){discard;} }\n#endif\n";
+        const DRAWS: &str = "#ifdef VERTEX\n#endif\n#ifdef FRAGMENT\nvoid main(){}\n#endif\n";
+        let discards = |parts: &[&str]| source_discards(&shader_with_source(parts.concat().as_bytes()));
+        assert_eq!(discards(&[CUTS, CUTS]), Discards { any: true, all: true });
+        assert_eq!(discards(&[CUTS, DRAWS]), Discards { any: true, all: false });
+        assert_eq!(discards(&[DRAWS, DRAWS]), Discards::default());
     }
 
     #[test]
