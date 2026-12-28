@@ -504,6 +504,9 @@ pub(crate) fn content_filename(base: &str, data: &[u8], kind: ContentKind) -> St
     if let Some(name) = rules.iter().find_map(|(suffixes, target, force)| replace_suffix(base, suffixes, target, *force)) {
         return name;
     }
+    if let Some(stem) = base.strip_suffix(".skl").filter(|stem| !stem.is_empty()) {
+        return format!("{}.{}", stem, if is_json_bytes(data) { "json" } else { "skel" });
+    }
     if base.contains('.') {
         base.to_string()
     } else if is_json_bytes(data) {

@@ -1282,6 +1282,14 @@ mod tests {
     }
 
     #[test]
+    fn skl_texts_are_named_by_their_content() {
+        let name = |base: &str, data: &[u8]| common::content_filename(base, data, common::ContentKind::Other);
+        assert_eq!(name("fox.skl", b"{\"skeleton\":{}}"), "fox.json");
+        assert_eq!(name("fox.skl", &[0xff, 0x01]), "fox.skel");
+        assert_eq!(name("fox.atlas", b"fox.png"), "fox.atlas");
+    }
+
+    #[test]
     fn mask_follows_numbered_page_stem() {
         assert_eq!(spine_mask_name("p.png", "p_alpha.png", 1), "p_alpha.png");
         assert_eq!(spine_mask_name("p.png", "p_alpha.png", 2), "p (2)_alpha.png");
