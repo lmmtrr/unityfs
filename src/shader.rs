@@ -38,21 +38,9 @@ pub fn shader_text(value: &UnityValue, version: &UnityVersion) -> Option<String>
     if let Some(parsed) = value.get("m_ParsedForm").filter(|_| value.get("compressedBlob").is_some()) {
         let platforms: Vec<i64> = arr(value.get("platforms")).iter().map(|p| num(Some(p))).collect();
         let blob = bytes(value.get("compressedBlob")).unwrap_or_default();
-        let offsets = nested(value.get("offsets"));
-        let compressed = nested(value.get("compressedLengths"));
-        let decompressed = nested(value.get("decompressedLengths"));
+        let [offsets, compressed, decompressed] = ["offsets", "compressedLengths", "decompressedLengths"].map(|key| nested(value.get(key)));
         let programs: Vec<Option<Programs>> = (0..platforms.len())
-            .map(|i| {
-                let segments = (0..offsets.get(i).map_or(0, Vec::len))
-                    .map(|j| {
-                        let start = *offsets[i].get(j)? as usize;
-                        let len = *compressed.get(i)?.get(j)? as usize;
-                        let size = *decompressed.get(i)?.get(j)? as usize;
-                        decompress(blob.get(start..start.checked_add(len)?)?, size)
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                Some(Programs::read(segments, version))
-            })
+            .map(|i| Some(Programs::read(platform_segments(&blob, offsets.get(i).map_or(&[], Vec::as_slice), compressed.get(i).map_or(&[], Vec::as_slice), decompressed.get(i).map_or(&[], Vec::as_slice))?, version)))
             .collect();
         let mut out = String::from(HEADER);
         let ctx = Context { platforms: &platforms, programs: &programs, keywords: strings(parsed.get("m_KeywordNames")) };
@@ -138,6 +126,65 @@ pub fn source_discards(value: &UnityValue) -> Discards {
         }
     }
     count.result(true)
+}
+
+fn platform_segments(blob: &[u8], offsets: &[u64], compressed: &[u64], decompressed: &[u64]) -> Option<Vec<Vec<u8>>> {
+    let segment = |(j, &start): (usize, &u64)| {
+        let start = start as usize;
+        let end = start.checked_add(*compressed.get(j)? as usize)?;
+        decompress(blob.get(start..end)?, *decompressed.get(j)? as usize)
+    };
+    offsets.iter().enumerate().map(segment).collect()
+}
+
+fn is_flat_value(text: &str) -> bool {
+    let is_uniform = text.strip_prefix('_').and_then(|rest| rest.split_once('.')).is_some_and(|(name, part)| part.len() == 1 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    is_uniform || text.parse::<f32>().is_ok()
+}
+
+fn writes_flat_alpha(source: &str) -> bool {
+    let Some((_, fragment)) = source.split_once("#ifdef FRAGMENT") else { return false };
+    let written = |line: &str| {
+        let (target, value) = line.trim().strip_suffix(';')?.split_once(" = ")?;
+        let part = target.to_ascii_lowercase().strip_prefix("sv_target0")?.to_string();
+        (part.is_empty() || part.starts_with('.') && part.contains('w')).then(|| part == ".w" && is_flat_value(value))
+    };
+    let writes: Vec<bool> = fragment.lines().filter_map(written).collect();
+    !fragment.contains("discard") && !writes.is_empty() && writes.iter().all(|&flat| flat)
+}
+
+pub fn has_flat_alpha(value: &UnityValue) -> bool {
+    const DRAWS_VISIBLE: [f32; 2] = [3.0, 4.0];
+    let first_sub = value.get("m_ParsedForm").and_then(|parsed| arr(parsed.get("m_SubShaders")).first());
+    let passes = arr(first_sub.and_then(|sub| sub.get("m_Passes")));
+    let draws = |pass: &&UnityValue| {
+        let state = pass.get("m_State");
+        let mask = state.and_then(|s| s.get("rtBlend0")).and_then(|blend| blend.get("colMask"));
+        num(pass.get("m_Type")) == 0 && value_of(mask).0 != 0.0 && DRAWS_VISIBLE.contains(&value_of(state.and_then(|s| s.get("zTest"))).0)
+    };
+    let Some(stage) = passes.iter().find(draws).and_then(|pass| pass.get("progVertex")) else { return false };
+    let players = arr(stage.get("m_PlayerSubPrograms")).iter().flat_map(|group| arr(Some(group)));
+    let subs: Vec<(i64, usize)> = arr(stage.get("m_SubPrograms")).iter().chain(players).map(|sub| (num(sub.get("m_GpuProgramType")), num(sub.get("m_BlobIndex")) as usize)).collect();
+    let blob = bytes(value.get("compressedBlob")).unwrap_or_default();
+    let [offsets, compressed, decompressed] = ["offsets", "compressedLengths", "decompressedLengths"].map(|key| nested(value.get(key)));
+    let mut is_found = false;
+    for (i, platform) in arr(value.get("platforms")).iter().map(|p| num(Some(p))).enumerate().filter(|(_, p)| GL_PLATFORMS.contains(p)) {
+        let indices: HashSet<usize> = subs.iter().filter(|(kind, _)| usable(platform, *kind)).map(|(_, index)| *index).collect();
+        let (Some(starts), Some(lens), Some(sizes)) = (offsets.get(i), compressed.get(i), decompressed.get(i)) else { continue };
+        if indices.is_empty() {
+            continue;
+        }
+        if sizes.iter().sum::<u64>() > DISCARD_SCAN_LIMIT as u64 {
+            return false;
+        }
+        let Some(segments) = platform_segments(&blob, starts, lens, sizes) else { return false };
+        let programs = Programs::read(segments, &UnityVersion::default());
+        if !indices.iter().all(|&index| programs.get(index).is_some_and(|p| writes_flat_alpha(&String::from_utf8_lossy(&p.code)))) {
+            return false;
+        }
+        is_found = true;
+    }
+    is_found
 }
 
 fn decompress(data: &[u8], size: usize) -> Option<Vec<u8>> {
@@ -787,6 +834,10 @@ mod tests {
     }
 
     fn shader_with_source(source: &[u8]) -> UnityValue {
+        shader_with_depth_test(source, 4.0)
+    }
+
+    fn shader_with_depth_test(source: &[u8], z_test: f32) -> UnityValue {
         let program = blob_entry(4, &["FOG_ON"], source);
         let mut table = Vec::new();
         table.extend_from_slice(&1u32.to_le_bytes());
@@ -801,7 +852,7 @@ mod tests {
             ("m_Name", s("FORWARD")),
             ("culling", fv(0.0, "_Cull")),
             ("zWrite", fv(0.0, NONINIT)),
-            ("zTest", fv(4.0, NONINIT)),
+            ("zTest", fv(z_test, NONINIT)),
             ("rtSeparateBlend", UnityValue::Boolean(false)),
             ("rtBlend0", map(vec![("srcBlend", fv(5.0, NONINIT)), ("destBlend", fv(10.0, NONINIT)), ("srcBlendAlpha", fv(1.0, NONINIT)), ("destBlendAlpha", fv(0.0, NONINIT)), ("colMask", fv(15.0, NONINIT))])),
             ("fogMode", UnityValue::Int32(-1)),
@@ -856,6 +907,21 @@ mod tests {
         assert!(discards(&[DOUBLES, DOUBLES]).doubles);
         assert!(!discards(&[DOUBLES, DRAWS]).doubles);
         assert!(!discards(&[DRAWS, DOUBLES]).doubles);
+    }
+
+    #[test]
+    fn tells_shaders_whose_alpha_never_comes_from_a_texture() {
+        let is_flat = |body: &str| has_flat_alpha(&shader_with_source(format!("#ifdef VERTEX\n#endif\n#ifdef FRAGMENT\nvoid main(){{\n{body}\n}}\n#endif\n").as_bytes()));
+        assert!(is_flat("    SV_Target0.xyz = u_xlat0.xyz;\n    SV_Target0.w = _Fade.w;"));
+        assert!(is_flat("    SV_TARGET0.w = 1.0;"));
+        assert!(!is_flat("    SV_Target0.w = u_xlat0.w;"));
+        assert!(!is_flat("    SV_Target0.w = vs_COLOR0.w;"));
+        assert!(!is_flat("    SV_Target0 = u_xlat0;"));
+        assert!(!is_flat("    if(u_xlatb0){discard;}\n    SV_Target0.w = _Fade.w;"));
+        assert!(!is_flat("    SV_Target0.xyz = u_xlat0.xyz;"));
+        let after_depth_pass = |z_test: f32| has_flat_alpha(&shader_with_depth_test(b"#ifdef FRAGMENT\nvoid main(){\n    SV_Target0.w = _Fade.w;\n}\n#endif\n", z_test));
+        assert!(after_depth_pass(3.0));
+        assert!(!after_depth_pass(5.0));
     }
 
     #[test]
