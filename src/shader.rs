@@ -63,24 +63,32 @@ pub fn shader_text(value: &UnityValue, version: &UnityVersion) -> Option<String>
 }
 
 const GL_PLATFORMS: [i64; 4] = [0, 5, 9, 15];
+const DOUBLED_SRGB: &[u8] = b"vec3(2.0, 2.0, 2.0) + vec3(0.0549999997";
 const DISCARD_SCAN_LIMIT: usize = 64 << 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Discards {
     pub any: bool,
     pub all: bool,
+    pub doubles: bool,
 }
 
 #[derive(Default)]
 struct FragmentCount {
     total: usize,
     discarding: usize,
+    doubling: usize,
 }
 
 impl FragmentCount {
     fn add(&mut self, data: &[u8]) {
         let positions = |word: &'static [u8]| data.windows(word.len()).enumerate().filter(move |(_, w)| *w == word).map(|(at, _)| at);
         let starts: Vec<usize> = positions(b"#ifdef FRAGMENT").collect();
+        if self.doubling == self.total {
+            let doubled: Vec<usize> = positions(DOUBLED_SRGB).collect();
+            let ends = starts.iter().skip(1).copied().chain([data.len()]);
+            self.doubling += starts.iter().zip(ends).filter(|&(&start, end)| doubled.iter().any(|at| (start..end).contains(at))).count();
+        }
         let found: Vec<usize> = positions(b"discard").collect();
         if starts.is_empty() {
             self.total += found.len().min(1);
@@ -94,11 +102,11 @@ impl FragmentCount {
     }
 
     fn is_settled(&self) -> bool {
-        self.discarding > 0 && self.discarding < self.total
+        self.discarding > 0 && self.discarding < self.total && self.doubling < self.total
     }
 
     fn result(&self, is_complete: bool) -> Discards {
-        Discards { any: self.discarding > 0, all: is_complete && self.discarding > 0 && self.discarding == self.total }
+        Discards { any: self.discarding > 0, all: is_complete && self.discarding > 0 && self.discarding == self.total, doubles: is_complete && self.doubling > 0 && self.doubling == self.total }
     }
 }
 
@@ -841,9 +849,13 @@ mod tests {
         const CUTS: &str = "#ifdef VERTEX\n#endif\n#ifdef FRAGMENT\nvoid main(){ if(a){discard;} }\n#endif\n";
         const DRAWS: &str = "#ifdef VERTEX\n#endif\n#ifdef FRAGMENT\nvoid main(){}\n#endif\n";
         let discards = |parts: &[&str]| source_discards(&shader_with_source(parts.concat().as_bytes()));
-        assert_eq!(discards(&[CUTS, CUTS]), Discards { any: true, all: true });
-        assert_eq!(discards(&[CUTS, DRAWS]), Discards { any: true, all: false });
+        assert_eq!(discards(&[CUTS, CUTS]), Discards { any: true, all: true, doubles: false });
+        assert_eq!(discards(&[CUTS, DRAWS]), Discards { any: true, all: false, doubles: false });
         assert_eq!(discards(&[DRAWS, DRAWS]), Discards::default());
+        const DOUBLES: &str = "#ifdef VERTEX\n#endif\n#ifdef FRAGMENT\nvoid main(){ c = a * vec3(2.0, 2.0, 2.0) + vec3(0.0549999997, 0.0549999997, 0.0549999997); }\n#endif\n";
+        assert!(discards(&[DOUBLES, DOUBLES]).doubles);
+        assert!(!discards(&[DOUBLES, DRAWS]).doubles);
+        assert!(!discards(&[DRAWS, DOUBLES]).doubles);
     }
 
     #[test]
