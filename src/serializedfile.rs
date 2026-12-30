@@ -41,6 +41,16 @@ pub struct RefType {
     pub nodes: std::sync::Arc<[TypeTreeNode]>,
 }
 
+pub const LARGE_OBJECT_COUNT: i32 = 1_000_000;
+
+#[derive(Clone, Copy, Debug)]
+pub struct ObjectTable {
+    start: usize,
+    stride: usize,
+    count: usize,
+    data_offset: usize,
+}
+
 pub struct SerializedFile {
     pub data: crate::reader::ByteSource,
     pub version: u32,
@@ -51,6 +61,7 @@ pub struct SerializedFile {
     pub enable_type_tree: bool,
     pub types: Vec<SerializedType>,
     pub objects: Vec<ObjectReader>,
+    pub table: Option<ObjectTable>,
     pub externals: Vec<FileIdentifier>,
     pub object_map: std::collections::HashMap<i64, usize>,
     pub ref_types: Vec<RefType>,
@@ -149,13 +160,14 @@ impl SerializedFile {
         let big_id_enabled = if version >= 7 && version < 14 { reader.read_i32() } else { 0 };
         let object_count = reader.read_i32();
         let mut objects = Vec::new();
-        if object_count > 0 && object_count < 1_000_000 {
+        if object_count > 0 && object_count < LARGE_OBJECT_COUNT {
             let mut local_fallback_cache = std::collections::HashMap::new();
             for _ in 0..object_count {
                 if reader.pos >= reader.data.len() { break; }
                 objects.push(Self::read_object_inner(reader, version, big_id_enabled, &types, data_offset as usize, &mut local_fallback_cache));
             }
         }
+        let table = Self::skip_large_table(reader, version, object_count, data_offset as usize);
         if version >= 11 {
             let script_count = Self::read_count(reader);
             for _ in 0..script_count {
@@ -222,9 +234,89 @@ impl SerializedFile {
             enable_type_tree,
             types,
             objects,
+            table,
             externals,
             object_map,
             ref_types,
+        }
+    }
+
+    fn skip_large_table(reader: &mut Reader, version: u32, object_count: i32, data_offset: usize) -> Option<ObjectTable> {
+        if object_count < LARGE_OBJECT_COUNT || version < 17 {
+            return None;
+        }
+        let stride = if version >= 22 { 24 } else { 20 };
+        let start = reader.pos.next_multiple_of(4);
+        let count = object_count as usize;
+        let end = start.checked_add(count.checked_mul(stride)?).filter(|&end| end <= reader.data.len())?;
+        reader.pos = end;
+        Some(ObjectTable { start, stride, count, data_offset })
+    }
+
+    fn table_object(&self, table: &ObjectTable, index: usize, fallback: &mut std::collections::HashMap<i32, std::sync::Arc<[TypeTreeNode]>>) -> ObjectReader {
+        let mut reader = Reader { data: self.data.clone(), pos: table.start + index * table.stride, endian: self.endian, unity_version: self.unity_version.clone() };
+        Self::read_object_inner(&mut reader, self.version, 0, &self.types, table.data_offset, fallback)
+    }
+
+    fn table_int<const N: usize>(&self, at: usize) -> [u8; N] {
+        let mut bytes: [u8; N] = self.data[at..at + N].try_into().unwrap();
+        if self.endian == Endian::Big {
+            bytes.reverse();
+        }
+        bytes
+    }
+
+    fn find_in_table(&self, path_id: i64) -> Option<(&ObjectTable, usize)> {
+        let table = self.table.as_ref()?;
+        let id_at = |i: usize| i64::from_le_bytes(self.table_int(table.start + i * table.stride));
+        let (mut low, mut high) = (0, table.count);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if id_at(middle) < path_id { low = middle + 1 } else { high = middle }
+        }
+        (low < table.count && id_at(low) == path_id).then_some((table, low))
+    }
+
+    pub fn table_class(&self, path_id: i64) -> Option<i32> {
+        let (table, index) = self.find_in_table(path_id)?;
+        let type_index = i32::from_le_bytes(self.table_int(table.start + (index + 1) * table.stride - 4));
+        self.types.get(usize::try_from(type_index).ok()?).map(|t| t.class_id)
+    }
+
+    pub fn table_objects(&self, path_ids: impl Iterator<Item = i64>) -> Vec<ObjectReader> {
+        let mut fallback = std::collections::HashMap::new();
+        path_ids
+            .filter_map(|id| {
+                let (table, index) = self.find_in_table(id)?;
+                Some(self.table_object(table, index, &mut fallback))
+            })
+            .collect()
+    }
+
+    pub fn first_table_object(&self, class_id: i32) -> Option<ObjectReader> {
+        let table = self.table.as_ref()?;
+        let type_at = |i: usize| i32::from_le_bytes(self.table_int(table.start + (i + 1) * table.stride - 4));
+        let wanted: Vec<bool> = self.types.iter().map(|t| t.class_id == class_id).collect();
+        let index = (0..table.count).find(|&i| usize::try_from(type_at(i)).ok().and_then(|t| wanted.get(t)).is_some_and(|w| *w))?;
+        Some(self.table_object(table, index, &mut Default::default()))
+    }
+
+    pub(crate) fn with_objects(&self, data: crate::reader::ByteSource, objects: Vec<ObjectReader>) -> Self {
+        let object_map = objects.iter().enumerate().map(|(i, o)| (o.path_id, i)).collect();
+        Self {
+            data,
+            version: self.version,
+            endian: self.endian,
+            unity_version: self.unity_version.clone(),
+            version_origin: self.version_origin,
+            target_platform: self.target_platform,
+            enable_type_tree: self.enable_type_tree,
+            types: self.types.clone(),
+            objects,
+            table: None,
+            externals: self.externals.clone(),
+            object_map,
+            ref_types: self.ref_types.clone(),
         }
     }
 
@@ -505,5 +597,41 @@ mod tests {
         let file = read(99_999, 100_000, 0);
         assert_eq!(file.types.len(), 2);
         assert!(file.types.iter().all(|t| t.nodes.is_empty()));
+    }
+
+    #[test]
+    fn a_large_object_table_is_searched_without_expanding_it() {
+        let count = LARGE_OBJECT_COUNT;
+        let mut data = Vec::new();
+        for value in [0u32, 0, 22, 0] {
+            data.extend(value.to_be_bytes());
+        }
+        data.extend([0; 4]);
+        data.extend([0; 12]);
+        data.extend(1000i64.to_be_bytes());
+        data.extend([0; 8]);
+        data.extend(b"2022.3.0f1\0");
+        data.extend(19i32.to_le_bytes());
+        data.push(0);
+        data.extend(2i32.to_le_bytes());
+        for class_id in [4i32, 1] {
+            data.extend(class_id.to_le_bytes());
+            data.extend([0; 19]);
+        }
+        data.extend(count.to_le_bytes());
+        data.resize(data.len().next_multiple_of(4), 0);
+        for i in 0..count {
+            data.extend((i64::from(i) * 2 - 10).to_le_bytes());
+            data.extend((i as u64 * 8).to_le_bytes());
+            data.extend(8u32.to_le_bytes());
+            data.extend(i32::from(i == 7).to_le_bytes());
+        }
+        data.extend([0; 16]);
+        let file = SerializedFile::read(&mut Reader::new(data, UnityVersion::default()));
+        assert!(file.objects.is_empty());
+        assert_eq!((file.table_class(4), file.table_class(-10), file.table_class(3)), (Some(1), Some(4), None));
+        let found = file.table_objects([4, 5].into_iter());
+        assert_eq!(found.iter().map(|o| (o.path_id, o.class_id, o.byte_start, o.byte_size)).collect::<Vec<_>>(), [(4, 1, 1056, 8)]);
+        assert_eq!(file.first_table_object(1).map(|o| o.path_id), Some(4));
     }
 }

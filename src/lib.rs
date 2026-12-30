@@ -27,6 +27,7 @@ pub mod anim;
 pub mod managed;
 pub mod unitycn;
 pub mod container;
+pub mod prefab;
 
 pub use unity_version::UnityVersion;
 pub use reader::Reader;

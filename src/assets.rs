@@ -10,6 +10,8 @@ pub struct AssetManager {
     pub files: HashMap<String, SerializedFile>,
     pub raw_files: HashMap<String, ByteSource>,
     pub simplified_files: HashMap<String, String>,
+    pub prefab: Option<i64>,
+    pub(crate) streams: Option<crate::bundle::BundleFile>,
 }
 
 impl AssetManager {
@@ -18,6 +20,8 @@ impl AssetManager {
             files: HashMap::new(),
             raw_files: HashMap::new(),
             simplified_files: HashMap::new(),
+            prefab: None,
+            streams: None,
         }
     }
 
@@ -56,6 +60,9 @@ impl AssetManager {
 
     pub fn open_path<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         let path = path.as_ref();
+        if crate::prefab::split_path(path).is_some() {
+            return crate::metadata::Metadata::open(path)?.into_assets();
+        }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut manager = Self::from_source(map_file(path)?, &name)?;
         if !manager.files.is_empty() && manager.raw_files.is_empty() {
@@ -111,7 +118,10 @@ impl AssetManager {
     }
 
     pub fn resource_slice(&self, source: &str, offset: usize, size: usize) -> Option<Vec<u8>> {
-        self.raw_resource(source)?.get(offset..offset.checked_add(size)?).map(<[u8]>::to_vec)
+        match self.raw_resource(source) {
+            Some(data) => data.get(offset..offset.checked_add(size)?).map(<[u8]>::to_vec),
+            None => self.read_stream(source, offset as u64, size as u64),
+        }
     }
 
     pub fn streamed_resource(&self, res: &crate::value::UnityValue) -> Option<Vec<u8>> {

@@ -13,11 +13,12 @@ use crate::value::UnityValue;
 const ARRAY_LEN_PROBE: usize = 16 << 10;
 
 pub struct Metadata {
-    source: Source,
+    pub(crate) source: Source,
+    pub(crate) prefab: Option<i64>,
     pub files: Vec<MetadataFile>,
 }
 
-enum Source {
+pub(crate) enum Source {
     Bundle(BundleFile),
     File(ByteSource),
     Entries(Vec<ByteSource>),
@@ -26,7 +27,7 @@ enum Source {
 pub struct MetadataFile {
     pub name: String,
     pub file: SerializedFile,
-    node: usize,
+    pub(crate) node: usize,
 }
 
 impl MetadataFile {
@@ -58,6 +59,9 @@ impl MetadataFile {
 
 impl Metadata {
     pub fn open(path: &Path) -> Result<Self, String> {
+        if let Some((file, prefab)) = crate::prefab::split_path(path) {
+            return Self::open(&file)?.into_prefab(prefab);
+        }
         let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
         let mmap = unsafe { memmap2::Mmap::map(&file).map_err(|e| e.to_string())? };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -83,12 +87,15 @@ impl Metadata {
                 let file = SerializedFile::read(&mut Reader::new(bytes, bundle.engine_version.clone()));
                 files.push(MetadataFile { name: node.name.clone(), file, node: i });
             }
-            Ok(Self { source: Source::Bundle(bundle), files })
+            if files.iter().any(|f| f.file.table.is_some()) {
+                bundle.clear_cache();
+            }
+            Ok(Self { source: Source::Bundle(bundle), prefab: None, files })
         } else {
             let extent = SerializedFile::metadata_extent(&mmap).ok_or("not a SerializedFile")? as usize;
             let bytes = mmap[..extent.min(mmap.len())].to_vec();
             let file = SerializedFile::read(&mut Reader::new(bytes, UnityVersion::default()));
-            Ok(Self { source: Source::File(ByteSource::Mmap(Arc::new(mmap))), files: vec![MetadataFile { name, file, node: 0 }] })
+            Ok(Self { source: Source::File(ByteSource::Mmap(Arc::new(mmap))), prefab: None, files: vec![MetadataFile { name, file, node: 0 }] })
         }
     }
 
@@ -105,14 +112,14 @@ impl Metadata {
             files.push(MetadataFile { name: entry.name, file, node: sources.len() });
             sources.push(entry.data);
         }
-        Ok(Self { source: Source::Entries(sources), files })
+        Ok(Self { source: Source::Entries(sources), prefab: None, files })
     }
 
     pub fn is_bundle(&self) -> bool {
         !matches!(self.source, Source::File(_))
     }
 
-    fn read_range(&self, entry: &MetadataFile, offset: u64, len: u64) -> Result<Vec<u8>, String> {
+    pub(crate) fn read_range(&self, entry: &MetadataFile, offset: u64, len: u64) -> Result<Vec<u8>, String> {
         match &self.source {
             Source::Bundle(bundle) => bundle.read_node_range(entry.node, offset, len),
             Source::File(data) => Ok(slice_range(data, offset, len)),
