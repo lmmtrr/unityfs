@@ -55,6 +55,13 @@ impl AssetManager {
         }
         Metadata::open(path)?.keep_classes(classes).into_assets()
     }
+
+    pub fn open_numbered(path: &Path, classes: &[i32]) -> Result<Self, String> {
+        if crate::prefab::split_path(path).is_some() || !crate::player::is_player_data(path) {
+            return Self::open_classes(path, classes);
+        }
+        Metadata::open(path)?.numbered().keep_classes(classes).into_assets()
+    }
 }
 
 impl Metadata {

@@ -9,6 +9,7 @@ use crate::reader::{ByteSource, Reader};
 use crate::value::UnityValue;
 
 const PATH_MARK: &str = "#prefab=";
+const INNER_MARK: char = '@';
 const GAME_OBJECT: i32 = 1;
 const TRANSFORMS: [i32; 2] = [4, 224];
 const ASSET_BUNDLE: i32 = 142;
@@ -21,9 +22,21 @@ pub fn path_of(file: &Path, path_id: i64) -> PathBuf {
     path.into()
 }
 
-pub fn split_path(path: &Path) -> Option<(PathBuf, i64)> {
+pub fn path_in(file: &Path, inner: &str, path_id: i64) -> PathBuf {
+    let mut path = path_of(file, path_id).into_os_string();
+    path.push(format!("{INNER_MARK}{inner}"));
+    path.into()
+}
+
+pub struct PrefabId {
+    pub path_id: i64,
+    pub inner: Option<String>,
+}
+
+pub fn split_path(path: &Path) -> Option<(PathBuf, PrefabId)> {
     let (file, id) = path.to_str()?.rsplit_once(PATH_MARK)?;
-    Some((file.into(), id.parse().ok()?))
+    let (id, inner) = id.split_once(INNER_MARK).map_or((id, None), |(id, inner)| (id, Some(inner.to_string())));
+    Some((file.into(), PrefabId { path_id: id.parse().ok()?, inner }))
 }
 
 pub struct BundleItem {
@@ -117,7 +130,11 @@ impl Metadata {
         }
     }
 
-    pub(crate) fn into_prefab(self, path_id: i64) -> Result<Self, String> {
+    pub(crate) fn into_prefab(self, id: PrefabId) -> Result<Self, String> {
+        let path_id = id.path_id;
+        if let Some(inner) = id.inner {
+            return self.into_scene_model(&inner, path_id);
+        }
         let found = self.files.iter().find_map(|entry| {
             let table = self.bundle_table(entry)?;
             let item = table.items.iter().find(|item| item.path_id == path_id)?;
@@ -137,7 +154,7 @@ impl Metadata {
         Ok(Self { source: self.source, prefab: Some(path_id), files: vec![file] })
     }
 
-    fn belongs_to_scene(&self, entry: &MetadataFile, object: &ObjectReader) -> bool {
+    pub(crate) fn belongs_to_scene(&self, entry: &MetadataFile, object: &ObjectReader) -> bool {
         match object.class_id {
             GAME_OBJECT => true,
             114 => self.read_value(entry, object).is_some_and(|v| !pointers_in(&v, "m_GameObject").is_empty()),
@@ -145,7 +162,7 @@ impl Metadata {
         }
     }
 
-    fn objects_under(&self, entry: &MetadataFile, root: i64) -> HashSet<i64> {
+    pub fn objects_under(&self, entry: &MetadataFile, root: i64) -> HashSet<i64> {
         let object = |id: i64| entry.file.object_map.get(&id).map(|&i| &entry.file.objects[i]);
         let value = |id: i64| self.read_value(entry, object(id)?);
         let mut kept = HashSet::new();
@@ -208,8 +225,10 @@ mod tests {
     #[test]
     fn a_prefab_path_keeps_the_file_and_the_id() {
         let file = Path::new("dir/a#b.bundle");
-        assert_eq!(split_path(&path_of(file, -42)), Some((file.to_path_buf(), -42)));
-        assert_eq!(split_path(file), None);
+        let split = |path: &Path| split_path(path).map(|(file, id)| (file, id.path_id, id.inner));
+        assert_eq!(split(&path_of(file, -42)), Some((file.to_path_buf(), -42, None)));
+        assert_eq!(split(&path_in(file, "level1", 7)), Some((file.to_path_buf(), 7, Some("level1".to_string()))));
+        assert_eq!(split(file), None);
     }
 
     #[test]

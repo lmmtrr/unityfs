@@ -165,7 +165,7 @@ impl Metadata {
         let sf = &entry.file;
         let local = ObjectReader { byte_start: 0, byte_size: bytes.len(), serialized_type: obj.serialized_type.clone(), ..*obj };
         let mut r = Reader { data: bytes.clone(), pos: 0, endian: sf.endian, unity_version: sf.unity_version.clone() };
-        local.read_typetree_skipping(&mut r, &sf.ref_types, skip)
+        local.read_typetree_skipping(&mut r, &sf.ref_types, skip).map(|v| sf.numbered(v))
     }
 
     pub fn stored_bytes(&self, entry: &MetadataFile, offset: u64, len: u64) -> &[u8] {

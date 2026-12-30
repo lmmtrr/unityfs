@@ -188,14 +188,14 @@ impl AssetManager {
         };
         if obj.class_id == 114 && !sf.enable_type_tree {
             if let Some(nodes) = crate::managed::installed().and_then(|managed| self.managed_nodes(file_name, &managed, obj, &mut reader, &sf.ref_types, &sf.unity_version)) {
-                return obj.read_nodes_with(&mut reader, &sf.ref_types, &nodes, skip, packed);
+                return obj.read_nodes_with(&mut reader, &sf.ref_types, &nodes, skip, packed).map(|v| sf.numbered(v));
             }
         }
-        obj.read_typetree_with(&mut reader, &sf.ref_types, skip, packed)
+        obj.read_typetree_with(&mut reader, &sf.ref_types, skip, packed).map(|v| sf.numbered(v))
     }
 
     fn managed_nodes(&self, file_name: &str, managed: &crate::managed::Assemblies, obj: &crate::objectreader::ObjectReader, reader: &mut crate::reader::Reader, ref_types: &[crate::serializedfile::RefType], version: &crate::UnityVersion) -> Option<std::sync::Arc<[crate::serializedfile::TypeTreeNode]>> {
-        let base = obj.read_typetree_with(reader, ref_types, &[], &[]).ok()?;
+        let base = self.get_file_by_name(file_name)?.1.numbered(obj.read_typetree_with(reader, ref_types, &[], &[]).ok()?);
         let Some(crate::value::UnityValue::PPtr { file_id, path_id }) = base.get("m_Script") else { return None };
         let script = self.read_object_value(file_name, *file_id, *path_id).ok()?;
         let text = |key: &str| script.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();

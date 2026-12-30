@@ -65,6 +65,7 @@ pub struct SerializedFile {
     pub externals: Vec<FileIdentifier>,
     pub object_map: std::collections::HashMap<i64, usize>,
     pub ref_types: Vec<RefType>,
+    pub numbering: Option<std::sync::Arc<crate::player::Numbering>>,
 }
 
 impl SerializedFile {
@@ -238,6 +239,7 @@ impl SerializedFile {
             externals,
             object_map,
             ref_types,
+            numbering: None,
         }
     }
 
@@ -317,7 +319,15 @@ impl SerializedFile {
             externals: self.externals.clone(),
             object_map,
             ref_types: self.ref_types.clone(),
+            numbering: self.numbering.clone(),
         }
+    }
+
+    pub(crate) fn numbered(&self, mut value: crate::value::UnityValue) -> crate::value::UnityValue {
+        if let Some(numbering) = &self.numbering {
+            numbering.apply(&mut value);
+        }
+        value
     }
 
     fn read_count(reader: &mut Reader) -> usize {
