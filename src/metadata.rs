@@ -60,7 +60,9 @@ impl MetadataFile {
 impl Metadata {
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some((file, prefab)) = crate::prefab::split_path(path) {
-            return Self::open(&file)?.into_prefab(prefab);
+            let is_loose = prefab.inner.is_some() && !crate::player::is_player_data(&file);
+            let meta = if is_loose { Self::open_player_folder(&file)? } else { Self::open(&file)? };
+            return meta.into_prefab(prefab);
         }
         let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
         let mmap = unsafe { memmap2::Mmap::map(&file).map_err(|e| e.to_string())? };

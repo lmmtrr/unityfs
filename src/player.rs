@@ -1,15 +1,19 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::assets::AssetManager;
+use crate::assets::{AssetManager, map_file};
 use crate::bundle::BundleFile;
-use crate::metadata::{Metadata, MetadataFile};
+use crate::metadata::{Metadata, MetadataFile, Source, looks_like_old_serialized_file, looks_like_serialized_file};
 use crate::objectreader::ObjectReader;
-use crate::reader::ByteSource;
+use crate::reader::{ByteSource, Reader};
+use crate::serializedfile::SerializedFile;
+use crate::unity_version::UnityVersion;
 use crate::value::UnityValue;
 
 const MAGIC: &[u8] = b"UnityFS\0";
 pub const GLOBALS: &str = "globalgamemanagers";
+const OLD_GLOBALS: &str = "mainData";
+const RESOURCES: [&str; 2] = [".ress", ".resource"];
 const ANIMATOR: i32 = 95;
 const LEAVES: &[i32] = &[28, 43, 48, 49, 74, 83, 90, 115, 128, 142, 147];
 
@@ -20,6 +24,22 @@ pub fn is_player_data(path: &Path) -> bool {
     let mut magic = [0; MAGIC.len()];
     let has_magic = std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && magic == MAGIC;
     has_magic && BundleFile::open_path(path).is_ok_and(|bundle| bundle.nodes.iter().any(|n| n.name == GLOBALS))
+}
+
+pub fn is_in_player_folder(path: &Path) -> bool {
+    path.parent().is_some_and(|dir| [GLOBALS, OLD_GLOBALS].iter().any(|name| dir.join(name).is_file()))
+}
+
+fn files_beside(path: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let entries = std::fs::read_dir(path.parent().ok_or("no folder")?).map_err(|e| e.to_string())?;
+    let mut files: Vec<(String, PathBuf)> = entries.flatten().filter(|e| e.path().is_file()).map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect();
+    files.sort();
+    Ok(files)
+}
+
+fn is_resource(name: &str) -> bool {
+    let name = name.to_lowercase();
+    RESOURCES.iter().any(|end| name.ends_with(end))
 }
 
 fn key_of(path: &str) -> String {
@@ -50,6 +70,18 @@ impl AssetManager {
             }
         }
         found
+    }
+
+    pub(crate) fn add_player_resources(&mut self, path: &Path) -> Result<(), String> {
+        for (name, path) in files_beside(path)?.into_iter().filter(|(name, _)| is_resource(name)) {
+            self.add_raw_file(name, map_file(&path)?);
+        }
+        Ok(())
+    }
+
+    pub fn stored_id(&self, path_id: i64) -> Option<(&str, i64)> {
+        let (name, file) = self.files.iter().find(|(_, file)| file.object_map.contains_key(&path_id))?;
+        Some((name, path_id - file.numbering.as_ref().map_or(0, |n| n.own)))
     }
 
     pub fn open_reachable(path: &Path, targets: HashSet<Target>) -> Result<Self, String> {
@@ -96,7 +128,22 @@ impl MetadataFile {
 
 impl Metadata {
     pub fn is_player(&self) -> bool {
-        self.is_bundle() && self.files.iter().any(|f| f.name == GLOBALS)
+        self.is_bundle() && self.files.iter().any(|f| f.name == GLOBALS || f.name == OLD_GLOBALS)
+    }
+
+    pub(crate) fn open_player_folder(path: &Path) -> Result<Self, String> {
+        let (mut files, mut sources) = (Vec::new(), Vec::new());
+        for (name, path) in files_beside(path)?.into_iter().filter(|(name, _)| !is_resource(name)) {
+            let data = map_file(&path)?;
+            if !looks_like_serialized_file(&data) && !looks_like_old_serialized_file(&data, data.len() as u64) {
+                continue;
+            }
+            let Some(extent) = SerializedFile::metadata_extent(&data) else { continue };
+            let head = data[..(extent as usize).min(data.len())].to_vec();
+            files.push(MetadataFile { name, file: SerializedFile::read(&mut Reader::new(head, UnityVersion::default())), node: sources.len() });
+            sources.push(data);
+        }
+        Ok(Self { source: Source::Entries(sources), prefab: None, files })
     }
 
     pub fn numbered(mut self) -> Self {
@@ -193,9 +240,8 @@ impl Metadata {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metadata::Source;
     use crate::reader::Endian;
-    use crate::serializedfile::{FileIdentifier, SerializedFile, SerializedType, TypeTreeNode};
+    use crate::serializedfile::{FileIdentifier, SerializedType, TypeTreeNode};
     use crate::version_detect::VersionOrigin;
 
     const MATERIAL: i32 = 21;
@@ -304,6 +350,14 @@ mod tests {
             assert!(assets.resolve_pptr(name, *file_id, *path_id).is_some());
         }
         assert_eq!(player().numbered().files[0].file.objects[0].path_id, 1);
+    }
+
+    #[test]
+    fn a_number_is_traced_back_to_its_file() {
+        let assets = scene().numbered().into_assets().unwrap();
+        assert_eq!(assets.stored_id(3 * NUMBERS_PER_FILE + 7), Some(("shared.assets", 7)));
+        assert_eq!(assets.stored_id(7), None);
+        assert!(is_resource("sharedassets1.assets.resS") && !is_resource("sharedassets1.assets"));
     }
 
     #[test]

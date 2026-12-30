@@ -60,8 +60,12 @@ impl AssetManager {
 
     pub fn open_path<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         let path = path.as_ref();
-        if crate::prefab::split_path(path).is_some() {
-            return crate::metadata::Metadata::open(path)?.into_assets();
+        if let Some((file, prefab)) = crate::prefab::split_path(path) {
+            let mut manager = crate::metadata::Metadata::open(path)?.into_assets()?;
+            if prefab.inner.is_some() && manager.streams.is_empty() {
+                manager.add_player_resources(&file)?;
+            }
+            return Ok(manager);
         }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let source = map_file(path)?;
