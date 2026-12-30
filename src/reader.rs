@@ -4,7 +4,7 @@ use crate::math::*;
 
 #[derive(Debug, Clone)]
 pub enum ByteSource {
-    Heap(Arc<[u8]>),
+    Heap(Arc<Vec<u8>>),
     Mmap(Arc<memmap2::Mmap>),
 }
 
@@ -21,7 +21,7 @@ impl std::ops::Deref for ByteSource {
 
 impl From<Vec<u8>> for ByteSource {
     fn from(data: Vec<u8>) -> Self {
-        ByteSource::Heap(Arc::from(data))
+        ByteSource::Heap(Arc::new(data))
     }
 }
 
@@ -42,7 +42,7 @@ pub struct Reader {
 impl Reader {
     pub fn new(data: Vec<u8>, unity_version: UnityVersion) -> Self {
         Self {
-            data: ByteSource::Heap(Arc::from(data)),
+            data: ByteSource::Heap(Arc::new(data)),
             pos: 0,
             endian: Endian::Big,
             unity_version,

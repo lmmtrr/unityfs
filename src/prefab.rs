@@ -174,6 +174,8 @@ impl Metadata {
             let mut data = Vec::new();
             let mut objects = Vec::with_capacity(entry.file.objects.len());
             for o in &entry.file.objects {
+                crate::pressure::check()?;
+                self.forget_before(entry, o.byte_start as u64);
                 data.resize(data.len().next_multiple_of(OBJECT_ALIGN), 0);
                 let byte_start = data.len();
                 data.extend(self.read_range(entry, o.byte_start as u64, o.byte_size as u64)?);
@@ -183,7 +185,7 @@ impl Metadata {
         }
         self.clear_cache();
         if let Source::Bundle(bundle) = self.source {
-            manager.streams = Some(bundle);
+            manager.streams.push(bundle.into());
         }
         Ok(manager)
     }
@@ -192,8 +194,7 @@ impl Metadata {
 impl AssetManager {
     pub(crate) fn read_stream(&self, source: &str, offset: u64, size: u64) -> Option<Vec<u8>> {
         let name = source.rsplit(['/', '\\']).next()?;
-        let bundle = self.streams.as_ref()?;
-        let node = bundle.nodes.iter().position(|n| n.name.eq_ignore_ascii_case(name))?;
+        let (bundle, node) = self.streams.iter().find_map(|b| Some((b, b.nodes.iter().position(|n| n.name.eq_ignore_ascii_case(name))?)))?;
         let data = bundle.read_node_range(node, offset, size).ok().filter(|data| data.len() as u64 == size);
         bundle.clear_cache();
         data

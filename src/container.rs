@@ -91,13 +91,16 @@ pub fn kind_of(head: &[u8], len: u64, name: &str) -> FileKind {
 }
 
 fn decompress_web(data: &[u8]) -> Result<Cow<'_, [u8]>, String> {
+    let room = crate::pressure::room();
     if data.starts_with(GZIP_MAGIC) {
         let mut out = Vec::new();
-        flate2::read::GzDecoder::new(data).read_to_end(&mut out).map_err(|e| format!("WebFile gzip: {}", e))?;
+        flate2::read::GzDecoder::new(data).take(room).read_to_end(&mut out).map_err(|e| format!("WebFile gzip: {}", e))?;
+        crate::pressure::allow(out.len() as u64 + 1)?;
         Ok(Cow::Owned(out))
     } else if is_brotli_web(data) {
         let mut out = Vec::new();
-        brotli_decompressor::Decompressor::new(data, 4096).read_to_end(&mut out).map_err(|e| format!("WebFile brotli: {}", e))?;
+        brotli_decompressor::Decompressor::new(data, 4096).take(room).read_to_end(&mut out).map_err(|e| format!("WebFile brotli: {}", e))?;
+        crate::pressure::allow(out.len() as u64 + 1)?;
         Ok(Cow::Owned(out))
     } else {
         Ok(Cow::Borrowed(data))

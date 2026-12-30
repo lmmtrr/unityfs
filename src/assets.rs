@@ -11,7 +11,7 @@ pub struct AssetManager {
     pub raw_files: HashMap<String, ByteSource>,
     pub simplified_files: HashMap<String, String>,
     pub prefab: Option<i64>,
-    pub(crate) streams: Option<crate::bundle::BundleFile>,
+    pub(crate) streams: Vec<Arc<crate::bundle::BundleFile>>,
 }
 
 impl AssetManager {
@@ -21,7 +21,7 @@ impl AssetManager {
             raw_files: HashMap::new(),
             simplified_files: HashMap::new(),
             prefab: None,
-            streams: None,
+            streams: Vec::new(),
         }
     }
 
@@ -64,7 +64,11 @@ impl AssetManager {
             return crate::metadata::Metadata::open(path)?.into_assets();
         }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let mut manager = Self::from_source(map_file(path)?, &name)?;
+        let source = map_file(path)?;
+        let mut manager = match Self::open_streaming(&source)? {
+            Some(manager) => manager,
+            None => Self::from_source(source, &name)?,
+        };
         if !manager.files.is_empty() && manager.raw_files.is_empty() {
             if let Some(dir) = path.parent() {
                 manager.add_resource_siblings(dir, &name);
@@ -83,6 +87,7 @@ impl AssetManager {
         for (name, data) in other.raw_files {
             self.raw_files.entry(name).or_insert(data);
         }
+        self.streams.extend(other.streams);
         Ok(())
     }
 
@@ -254,7 +259,7 @@ impl<'a> GameObjectNode<'a> {
     }
 }
 
-fn map_file(path: &Path) -> Result<ByteSource, String> {
+pub(crate) fn map_file(path: &Path) -> Result<ByteSource, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {}", path.display(), e))?;
     if file.metadata().map(|m| m.len() == 0).unwrap_or(false) {
         return Ok(Vec::new().into());

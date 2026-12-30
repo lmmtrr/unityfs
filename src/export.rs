@@ -63,6 +63,7 @@ pub fn export_bundle_file(file_path: &Path, out_dir: &Path, options: &ExportOpti
         let mut objects: Vec<_> = sf.objects.iter().collect();
         objects.sort_by_key(|o| o.class_id == 213);
         for obj in objects {
+            crate::pressure::check_disk()?;
             let class_id = obj.class_id;
             if !options.wants(asset_name, obj.path_id) {
                 continue;

@@ -351,6 +351,7 @@ fn decrypt_and_decompress(decryptor: Option<&Decryptor>, data: &[u8], flags: u16
 }
 
 fn reserve(out: &mut Vec<u8>, size: u64) -> Result<(), String> {
+    crate::pressure::allow(size)?;
     usize::try_from(size)
         .ok()
         .and_then(|size| out.try_reserve_exact(size).ok())
@@ -393,8 +394,24 @@ fn decompress_lzma(data: &[u8], uncompressed_size: usize) -> Result<Vec<u8>, Str
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn bundle_of(nodes: &[(&str, &[u8])], flags: u16) -> BundleFile {
+        let plain: Vec<u8> = nodes.iter().flat_map(|(_, data)| data.iter().copied()).collect();
+        let packed = lz4_flex::compress(&plain);
+        let mut made = bundle(&[(plain.len() as u32, flags, &packed)], plain.len() as u64);
+        let mut offset = 0;
+        made.nodes = nodes
+            .iter()
+            .map(|(name, data)| {
+                let node = BundleNode { offset, size: data.len() as u64, flags: 0, name: name.to_string() };
+                offset += node.size;
+                node
+            })
+            .collect();
+        made
+    }
 
     fn bundle(blocks: &[(u32, u16, &[u8])], node_size: u64) -> BundleFile {
         let mut info = vec![0; 16];

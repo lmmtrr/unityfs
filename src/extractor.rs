@@ -1038,6 +1038,7 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, wanted: 
     let mut done = 0;
     for (asset_name, sf) in &asset_manager.files {
         for obj in sf.objects.iter().filter(|obj| is_wanted(asset_name, obj)) {
+            crate::pressure::check_disk()?;
             let class_id = obj.class_id;
             if class_id == 74 {
                 clips.push((asset_name.as_str(), obj.path_id));
@@ -1156,6 +1157,7 @@ fn extract_assets_internal(asset_manager: AssetManager, out_dir: &Path, wanted: 
     }
     textures.sort_by_key(|(asset_name, _, path_id)| !page_textures.contains(&(asset_name.to_string(), *path_id)));
     for (asset_name, sf, path_id) in textures {
+        crate::pressure::check_disk()?;
         on_progress(done, total);
         done += 1;
         let Ok(value) = asset_manager.read_object_value(asset_name, 0, path_id) else { continue };
