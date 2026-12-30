@@ -26,6 +26,10 @@ pub fn is_player_data(path: &Path) -> bool {
     has_magic && BundleFile::open_path(path).is_ok_and(|bundle| bundle.nodes.iter().any(|n| n.name == GLOBALS))
 }
 
+pub fn is_globals(name: &str) -> bool {
+    name == GLOBALS || name == OLD_GLOBALS
+}
+
 pub fn is_in_player_folder(path: &Path) -> bool {
     path.parent().is_some_and(|dir| [GLOBALS, OLD_GLOBALS].iter().any(|name| dir.join(name).is_file()))
 }
@@ -128,7 +132,7 @@ impl MetadataFile {
 
 impl Metadata {
     pub fn is_player(&self) -> bool {
-        self.is_bundle() && self.files.iter().any(|f| f.name == GLOBALS || f.name == OLD_GLOBALS)
+        self.is_bundle() && self.files.iter().any(|f| is_globals(&f.name))
     }
 
     pub(crate) fn open_player_folder(path: &Path) -> Result<Self, String> {
