@@ -376,6 +376,8 @@ pub fn muscle_name(index: usize, version: &UnityVersion) -> Option<String> {
     })
 }
 
+const DEFAULT_ROTATION_ORDER: i64 = 4;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Rotation,
@@ -408,6 +410,7 @@ struct Curve {
     attribute: String,
     class_id: i64,
     script: Option<(i32, i64)>,
+    rotation_order: i64,
     keys: Vec<VecKey>,
 }
 
@@ -543,7 +546,7 @@ fn muscle_curves(clip: &UnityValue, names: &ClipNames, version: &UnityVersion, o
         } else {
             (names.path(path_hash), names.attribute(type_id as i32, custom, attribute))
         };
-        out.push(Curve { kind, path, attribute, class_id: type_id, script, keys: merge(&components) });
+        out.push(Curve { kind, path, attribute, class_id: type_id, script, rotation_order: if kind == Kind::Euler { custom } else { DEFAULT_ROTATION_ORDER }, keys: merge(&components) });
     }
 }
 
@@ -698,7 +701,8 @@ fn stored_curves(clip: &UnityValue, out: &mut Vec<Curve>) {
                 path: item.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                 attribute: item.get("attribute").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                 class_id: item.get("classID").and_then(|v| v.as_i64()).unwrap_or(0),
-            script: pptr(item.get("script")).filter(|s| s.1 != 0),
+                script: pptr(item.get("script")).filter(|s| s.1 != 0),
+                rotation_order: item.get("curve").and_then(|c| c.get("m_RotationOrder")).and_then(|v| v.as_i64()).unwrap_or(DEFAULT_ROTATION_ORDER),
                 keys,
             });
         }
@@ -758,7 +762,7 @@ fn write_curves(out: &mut String, field: &str, curves: &[Curve], kind: Kind) {
         for key in &curve.keys {
             let _ = writeln!(out, "      - serializedVersion: 3\n        time: {}\n        value: {}\n        inSlope: {}\n        outSlope: {}\n        tangentMode: 0\n        weightedMode: 0\n        inWeight: {}\n        outWeight: {}", float(key.time), components(&key.value, dimension), components(&key.in_slope, dimension), components(&key.out_slope, dimension), weight, weight);
         }
-        out.push_str("      m_PreInfinity: 2\n      m_PostInfinity: 2\n      m_RotationOrder: 4\n");
+        let _ = writeln!(out, "      m_PreInfinity: 2\n      m_PostInfinity: 2\n      m_RotationOrder: {}", curve.rotation_order);
         if kind == Kind::Float {
             let _ = writeln!(out, "    attribute: {}\n    path: {}\n    classID: {}\n    script: {{fileID: {}}}", scalar(&curve.attribute), scalar(&curve.path), curve.class_id, curve.script.map_or(0, |s| s.1));
         } else {
@@ -898,6 +902,24 @@ mod tests {
         assert!(yaml.contains("    attribute: Jaw Close\n    path: \n    classID: 95\n"));
         assert!(yaml.contains("    m_LoopTime: 1\n"));
         assert!(yaml.contains("  m_HasGenericRootTransform: 0\n"));
+    }
+
+    #[test]
+    fn euler_curves_keep_the_rotation_order_of_the_binding() {
+        let clip = map(vec![
+            ("m_Name", UnityValue::String("turn".to_string())),
+            ("m_ClipBindingConstant", map(vec![("genericBindings", UnityValue::Array(vec![binding(4, 1, 4, 0), binding(4, 2, 4, 4), binding(4, 3, 2, 0)]))])),
+            ("m_MuscleClip", map(vec![
+                ("m_StopTime", UnityValue::Float(1.0)),
+                ("m_Clip", map(vec![("data", map(vec![
+                    ("m_StreamedClip", map(vec![("curveCount", UnityValue::UInt32(0)), ("data", UnityValue::Array(Vec::new()))])),
+                    ("m_ConstantClip", map(vec![("data", UnityValue::Array(vec![UnityValue::Float(1.0); 10]))])),
+                ]))])),
+            ])),
+        ]);
+        let yaml = anim_yaml(&clip, &ClipNames::new(), &UnityVersion::empty()).unwrap();
+        let orders: Vec<&str> = yaml.lines().filter_map(|line| line.trim().strip_prefix("m_RotationOrder: ")).collect();
+        assert_eq!(orders, ["4", "0", "4"]);
     }
 
     #[test]
