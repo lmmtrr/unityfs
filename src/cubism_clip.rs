@@ -232,6 +232,7 @@ pub(crate) fn motion3_json(clip: &UnityValue, targets: &HashMap<u32, String>, as
     if json_curves.is_empty() {
         return None;
     }
+    crate::export_common::sort_motion_curves(&mut json_curves);
     let looped = num(muscle.get("m_LoopTime")).is_some_and(|v| v != 0.0);
     let fps = num(clip.get("m_SampleRate")).filter(|r| *r > 0.0).unwrap_or(30.0);
     serde_json::to_vec_pretty(&serde_json::json!({
@@ -318,5 +319,14 @@ mod tests {
         assert_eq!(json["Curves"][1]["Target"], "PartOpacity");
         assert_eq!(json["Curves"][1]["Id"], "PartB");
         assert_eq!(json["Curves"][1]["Segments"], serde_json::json!([0.0, 0.5, 0.0, 3.0, 0.5]));
+    }
+
+    #[test]
+    fn curves_are_grouped_by_target() {
+        let curve = |target: &str, id: &str| serde_json::json!({ "Target": target, "Id": id });
+        let mut curves = vec![curve("Parameter", "a"), curve("PartOpacity", "b"), curve("Model", "Opacity"), curve("Parameter", "c"), curve("PartOpacity", "d")];
+        crate::export_common::sort_motion_curves(&mut curves);
+        let ids: Vec<&str> = curves.iter().map(|c| c["Id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["Opacity", "a", "c", "b", "d"]);
     }
 }

@@ -139,6 +139,10 @@ fn add_segments(
     *total_segment_count += 1;
 }
 
+pub(crate) fn sort_motion_curves(curves: &mut [serde_json::Value]) {
+    curves.sort_by_key(|curve| ["Model", "Parameter", "PartOpacity"].iter().position(|target| curve["Target"] == *target));
+}
+
 pub(crate) fn convert_fade_motion_to_json(value: &UnityValue) -> Option<serde_json::Value> {
     let map = match value {
         UnityValue::Map(m) => m,
@@ -231,6 +235,7 @@ pub(crate) fn convert_fade_motion_to_json(value: &UnityValue) -> Option<serde_js
             "Segments": segments,
         }));
     }
+    sort_motion_curves(&mut curves_json);
     let curve_count = curves_json.len();
     let motion_json = serde_json::json!({
         "Version": 3,
