@@ -16,6 +16,7 @@ pub enum UnityVersionType {
     Final = 3,
     Patch = 4,
     Experimental = 5,
+    Tuanjie = 6,
     Unknown = 255,
 }
 
@@ -28,6 +29,7 @@ impl From<&str> for UnityVersionType {
             "f" => Self::Final,
             "p" => Self::Patch,
             "x" => Self::Experimental,
+            "t" => Self::Tuanjie,
             _ => Self::Unknown,
         }
     }
@@ -64,6 +66,7 @@ impl UnityVersion {
             3 => UnityVersionType::Final,
             4 => UnityVersionType::Patch,
             5 => UnityVersionType::Experimental,
+            6 => UnityVersionType::Tuanjie,
             _ => UnityVersionType::Unknown,
         }
     }
@@ -156,6 +159,7 @@ impl std::fmt::Display for UnityVersion {
                 UnityVersionType::Final => 'f',
                 UnityVersionType::Patch => 'p',
                 UnityVersionType::Experimental => 'x',
+                UnityVersionType::Tuanjie => 't',
                 UnityVersionType::Unknown => 'u',
             };
             write!(f, "{}.{}.{}{}{}", self.major(), self.minor(), self.patch(), type_char, self.type_number())

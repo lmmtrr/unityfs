@@ -2,12 +2,17 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use crate::assets::AssetManager;
+use crate::unity_version::{UnityVersion, UnityVersionType};
 use crate::value::UnityValue;
 use crate::spine_variant::{material_overrides, tex_env_textures, variant_mask_name, variant_skeleton_name};
 use crate::export_common as common;
 use crate::classes::TryFromUnityValue;
 
 const XBOX360_PLATFORM: i32 = 11;
+
+const BIG_ENDIAN_PLATFORMS: [i32; 4] = [3, 10, XBOX360_PLATFORM, 30];
+
+const TUANJIE_IMAGE_FORMATS: UnityVersion = UnityVersion::new(2022, 3, 62, UnityVersionType::Tuanjie, 8);
 
 const EAC_MODIFIERS: [[i32; 8]; 16] = [
     [-3, -6, -9, -15, 2, 5, 8, 14],
@@ -175,12 +180,13 @@ pub(crate) fn minimum_input_size(format: i32, width: usize, height: usize) -> Op
         1 | 63 | 75 => pixels(1),
         2 | 7 | 9 | 13 | 15 | 21 | 62 | 76 | 79 => pixels(2),
         3 | 8 | 77 => pixels(3),
-        4 | 5 | 14 | 16 | 18 | 22 | 72 | 78 | 80 => pixels(4),
+        4 | 5 | 14 | 16 | 18 | 22 | 37 | 72 | 78 | 80 => pixels(4),
         73 | 81 => pixels(6),
         17 | 19 | 74 | 82 => pixels(8),
+        23 => pixels(12),
         6 | 20 => pixels(16),
-        10 | 26 | 34 | 35 | 41 | 42 | 45 | 46 | 60 | 61 => blocks(4, 4, 8),
-        11 | 12 | 24 | 25 | 27 | 36 | 43 | 44 | 47 | 48 | 54 | 66 => blocks(4, 4, 16),
+        10 | 26 | 34 | 35 | 41 | 42 | 45 | 46 | 60 => blocks(4, 4, 8),
+        11 | 12 | 24 | 25 | 27 | 36 | 43 | 44 | 47 | 48 | 54 | 61 | 66 => blocks(4, 4, 16),
         30 | 31 => width.max(16).saturating_mul(height.max(8)) / 4,
         32 | 33 => width.max(8).saturating_mul(height.max(8)) / 2,
         49 | 55 | 67 => blocks(5, 5, 16),
@@ -207,8 +213,41 @@ pub(crate) fn block_dimensions(format: i32) -> (usize, usize) {
     }
 }
 
+fn decode_image_file(width: usize, height: usize, format: i32, data: &[u8], flip_y: bool) -> Option<Vec<u8>> {
+    let kind = match format {
+        75..=77 => image::ImageFormat::Png,
+        78 | 79 => image::ImageFormat::WebP,
+        _ => return None,
+    };
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(data), kind);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = u32::try_from(width).ok();
+    limits.max_image_height = u32::try_from(height).ok();
+    reader.limits(limits);
+    let mut pixels = reader.decode().ok()?.into_rgba8();
+    if pixels.dimensions() != (width as u32, height as u32) {
+        return None;
+    }
+    if flip_y {
+        image::imageops::flip_vertical_in_place(&mut pixels);
+    }
+    Some(pixels.into_raw())
+}
+
+fn has_swapped_bytes(platform: i32, format: i32, data: &[u8]) -> bool {
+    match format {
+        2 | 7 => BIG_ENDIAN_PLATFORMS.contains(&platform),
+        10 | 12 => platform == XBOX360_PLATFORM,
+        28 | 29 => platform == XBOX360_PLATFORM && data.starts_with(b"xH"),
+        _ => false,
+    }
+}
+
 fn decode_texture(width: usize, height: usize, format: i32, image_data: &[u8], version: &crate::unity_version::UnityVersion, flip_y: bool) -> Option<Vec<u8>> {
     width.checked_mul(height)?;
+    if format >= 75 && version.ver_type() == UnityVersionType::Tuanjie && *version >= TUANJIE_IMAGE_FORMATS {
+        return decode_image_file(width, height, format, image_data, flip_y);
+    }
     if image_data.len() < minimum_input_size(format, width, height)? {
         return None;
     }
@@ -227,10 +266,10 @@ fn decode_texture(width: usize, height: usize, format: i32, image_data: &[u8], v
     decompressed.resize(buffer_size, 0u32);
     let mut success = false;
     let expected_input_size = match format {
-        10 | 34 | 45 | 46 | 60 | 61 => {
+        10 | 34 | 45 | 46 | 60 => {
             Some(((width + 3) / 4) * ((height + 3) / 4) * 8)
         }
-        12 | 25 | 27 | 47 => {
+        12 | 25 | 27 | 47 | 61 => {
             Some(((width + 3) / 4) * ((height + 3) / 4) * 16)
         }
         26 => {
@@ -410,13 +449,14 @@ fn decode_texture(width: usize, height: usize, format: i32, image_data: &[u8], v
             }
             success = true;
         }
-        9 | 15 | 16 | 18 | 19 | 62 | 63 | 72 | 73 | 74 | 75..=82 => {
+        9 | 15 | 16 | 18 | 19 | 23 | 62 | 63 | 72 | 73 | 74 | 75..=82 => {
             let (channels, channel_size) = match format {
                 9 => (1, 2),
                 15 => (1, 2),
                 16 => (2, 2),
                 18 => (1, 4),
                 19 => (2, 4),
+                23 => (3, 4),
                 62 => (2, 1),
                 63 => (1, 1),
                 72 => (2, 2),
@@ -431,7 +471,7 @@ fn decode_texture(width: usize, height: usize, format: i32, image_data: &[u8], v
                 81 => (3, 2),
                 _ => (4, 2),
             };
-            let is_float = matches!(format, 15 | 16 | 18 | 19);
+            let is_float = matches!(format, 15 | 16 | 18 | 19 | 23);
             let sign_bit = if format >= 75 { 0x80 } else { 0 };
             let to_u8 = |c: &[u8]| -> u8 {
                 match (is_float, channel_size) {
@@ -449,7 +489,7 @@ fn decode_texture(width: usize, height: usize, format: i32, image_data: &[u8], v
             }
             success = true;
         }
-        14 => {
+        14 | 37 => {
             for (i, chunk) in safe_image_data.chunks_exact(4).enumerate().take(width * height) {
                 decompressed[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             }
@@ -476,7 +516,7 @@ fn decode_texture(width: usize, height: usize, format: i32, image_data: &[u8], v
         32 | 33 => {
             success = texture2ddecoder::decode_pvrtc_4bpp(safe_image_data, aligned_w, aligned_h, &mut decompressed).is_ok();
         }
-        34 | 60 | 61 => {
+        34 | 60 => {
             success = texture2ddecoder::decode_etc1(safe_image_data, aligned_w, aligned_h, &mut decompressed).is_ok();
         }
         35 => {
@@ -503,7 +543,7 @@ fn decode_texture(width: usize, height: usize, format: i32, image_data: &[u8], v
         46 => {
             success = texture2ddecoder::decode_etc2_rgba1(safe_image_data, aligned_w, aligned_h, &mut decompressed).is_ok();
         }
-        47 => {
+        47 | 61 => {
             success = texture2ddecoder::decode_etc2_rgba8(safe_image_data, aligned_w, aligned_h, &mut decompressed).is_ok();
         }
         48 | 54 | 66 => {
@@ -557,7 +597,7 @@ pub fn decompress_unity_texture(value: &UnityValue, image_data: &[u8], version: 
     let (width, height) = (usize::try_from(field("m_Width")).ok()?, usize::try_from(field("m_Height")).ok()?);
     let format = field("m_TextureFormat");
     let swapped: Vec<u8>;
-    let image_data = if platform == XBOX360_PLATFORM && matches!(format, 7 | 10 | 12 | 28 | 29) {
+    let image_data = if has_swapped_bytes(platform, format, image_data) {
         swapped = image_data.chunks(2).flat_map(|pair| pair.iter().rev().copied()).collect();
         &swapped
     } else {
@@ -1254,6 +1294,60 @@ mod tests {
         assert!(decode_bc7(&data, w, h, &mut actual));
         assert_eq!(actual, expected);
         assert!(!decode_bc7(&data[..data.len() - 1], w, h, &mut actual));
+    }
+
+    fn decode(format: i32, width: i32, height: i32, data: &[u8], platform: i32, version: &str, flip_y: bool) -> Option<Vec<u8>> {
+        let fields = [("m_Width", width), ("m_Height", height), ("m_TextureFormat", format)];
+        let value = UnityValue::Map(fields.map(|(k, v)| (k.to_string(), UnityValue::Int32(v))).into());
+        decompress_unity_texture(&value, data, &version.parse().unwrap(), platform, flip_y)
+    }
+
+    #[test]
+    fn sixteen_bit_colors_are_swapped_on_big_endian_platforms() {
+        for platform in BIG_ENDIAN_PLATFORMS {
+            assert_eq!(decode(7, 1, 1, &[0xF8, 0], platform, "5.0.0f1", false).unwrap(), [255, 0, 0, 255]);
+            assert_eq!(decode(2, 1, 1, &[0xFF, 0], platform, "5.0.0f1", false).unwrap(), [255, 0, 0, 255]);
+        }
+        assert_eq!(decode(7, 1, 1, &[0, 0xF8], 19, "5.0.0f1", false).unwrap(), [255, 0, 0, 255]);
+        assert_eq!(decode(2, 1, 1, &[0, 0xFF], 19, "5.0.0f1", false).unwrap(), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn crunched_data_is_swapped_only_when_its_signature_is() {
+        assert!(has_swapped_bytes(XBOX360_PLATFORM, 28, b"xH"));
+        assert!(!has_swapped_bytes(XBOX360_PLATFORM, 28, b"Hx"));
+        assert!(!has_swapped_bytes(19, 29, b"xH"));
+    }
+
+    #[test]
+    fn etc_rgba8_3ds_has_sixteen_byte_blocks() {
+        let data: Vec<u8> = (0..4u8).flat_map(|i| [60 * i, 0x11, 0, 0, 0, 0, 0, 0, 0x40 * i, 0x20 * i, 0x10, 0, 0, 0, 0, 0]).collect();
+        let pixels = decode(61, 8, 8, &data, 13, "5.0.0f1", false).unwrap();
+        assert_eq!(pixels, decode(47, 8, 8, &data, 13, "5.0.0f1", false).unwrap());
+        assert!(decode(61, 8, 8, &data[..32], 13, "5.0.0f1", false).is_none());
+    }
+
+    #[test]
+    fn decodes_rgb_float_and_old_bgra32() {
+        let data: Vec<u8> = [1.0f32, 0.0, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(decode(23, 1, 1, &data, 19, "5.0.0f1", false).unwrap(), [255, 0, 255, 255]);
+        assert_eq!(decode(37, 1, 1, &[1, 2, 3, 4], 19, "5.0.0f1", false).unwrap(), [3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn tuanjie_image_formats_are_png_and_webp_files() {
+        let rows = [[10, 20, 30, 255], [40, 50, 60, 128]];
+        let image = image::RgbaImage::from_raw(1, 2, rows.concat()).unwrap();
+        for (format, kind) in [(75, image::ImageFormat::Png), (78, image::ImageFormat::WebP)] {
+            let mut file = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut file, kind).unwrap();
+            let file = file.into_inner();
+            assert_eq!(decode(format, 1, 2, &file, 19, "2022.3.62t8", false).unwrap(), rows.concat());
+            assert_eq!(decode(format, 1, 2, &file, 19, "2022.3.62t8", true).unwrap(), [rows[1], rows[0]].concat());
+            assert!(decode(format, 2, 2, &file, 19, "2022.3.62t8", false).is_none());
+        }
+        assert_eq!(decode(75, 1, 1, &[0xFF], 19, "2022.3.62t7", false).unwrap(), [127, 0, 0, 255]);
+        assert_eq!(decode(75, 1, 1, &[0xFF], 19, "2022.3.62f8", false).unwrap(), [127, 0, 0, 255]);
     }
 
     #[test]

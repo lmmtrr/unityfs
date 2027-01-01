@@ -1,7 +1,7 @@
 use crate::value::UnityValue;
 
 pub fn is_hdr_format(format: i32) -> bool {
-    matches!(format, 15..=20 | 22 | 24)
+    matches!(format, 15..=20 | 22..=24)
 }
 
 pub fn texture_format(value: &UnityValue) -> i32 {
@@ -47,6 +47,7 @@ fn decode(width: usize, height: usize, format: i32, data: &[u8]) -> Option<Vec<f
         18 => count.checked_mul(4)?,
         19 => count.checked_mul(8)?,
         20 => count.checked_mul(16)?,
+        23 => count.checked_mul(12)?,
         _ => 0,
     };
     if need > 0 && data.len() < need {
@@ -56,13 +57,14 @@ fn decode(width: usize, height: usize, format: i32, data: &[u8]) -> Option<Vec<f
     out.try_reserve_exact(out_len).ok()?;
     out.resize(out_len, 0.0);
     match format {
-        15..=20 => {
+        15..=20 | 23 => {
             let (channels, size) = match format {
                 15 => (1, 2),
                 16 => (2, 2),
                 17 => (4, 2),
                 18 => (1, 4),
                 19 => (2, 4),
+                23 => (3, 4),
                 _ => (4, 4),
             };
             if data.len() < count * channels * size {
@@ -146,6 +148,13 @@ mod tests {
         let n: u32 = (16 << 27) | (256 << 18) | (128 << 9) | 256;
         let (_, _, rgba) = decode_hdr_texture(&texture(22, 1, 1), &n.to_le_bytes(), 0, false).unwrap();
         assert_eq!(rgba, vec![256.0 / 256.0, 128.0 / 256.0, 256.0 / 256.0, 1.0]);
+    }
+
+    #[test]
+    fn decodes_three_channel_floats() {
+        let data: Vec<u8> = [4.0f32, 0.5, 0.25].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let (_, _, rgba) = decode_hdr_texture(&texture(23, 1, 1), &data, 0, false).unwrap();
+        assert_eq!(rgba, [4.0, 0.5, 0.25, 1.0]);
     }
 
     #[test]
