@@ -548,22 +548,14 @@ impl<'a> TypeTreeReader<'a> {
             }
             "StreamingInfo" => {
                 let end = self.get_node_end(nodes, *index);
-                let is_32bit = streaming_offset_is_32bit(nodes, *index);
-                if is_32bit {
-                    self.reader.pos += 8;
-                    let len = self.reader.read_i32();
-                    if len > 0 && len < 10_000_000 {
-                        self.reader.pos += len as usize;
-                    }
-                    self.reader.align(4);
-                } else {
-                    self.reader.pos += 12;
-                    let len = self.reader.read_i32();
-                    if len > 0 && len < 10_000_000 {
-                        self.reader.pos += len as usize;
-                    }
-                    self.reader.align(4);
+                let obj_limit = self.obj_end.min(self.reader.data.len());
+                let skip = if streaming_offset_is_32bit(nodes, *index) { 8 } else { 12 };
+                self.reader.pos = self.reader.pos.saturating_add(skip).min(obj_limit);
+                let len = self.reader.read_i32();
+                if len > 0 && len < 10_000_000 {
+                    self.reader.pos = self.reader.pos.saturating_add(len as usize).min(obj_limit);
                 }
+                self.reader.align(4);
                 *index = end - 1;
             }
             _ => {
@@ -628,10 +620,18 @@ impl<'a> TypeTreeReader<'a> {
             }
         }
         if size > 0 {
+            let obj_limit = self.obj_end.min(self.reader.data.len());
             if let Some(element_size) = self.get_subtree_byte_size(nodes, element_node_start) {
-                self.reader.pos += element_size * size as usize;
+                self.reader.pos = element_size
+                    .checked_mul(size as usize)
+                    .and_then(|n| self.reader.pos.checked_add(n))
+                    .map(|p| p.min(obj_limit))
+                    .unwrap_or(obj_limit);
             } else {
                 for _ in 0..size {
+                    if self.reader.pos >= obj_limit {
+                        break;
+                    }
                     let mut element_index = element_node_start;
                     self.skip_node(nodes, &mut element_index);
                 }
