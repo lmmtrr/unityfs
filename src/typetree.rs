@@ -105,8 +105,9 @@ impl<'a> TypeTreeReader<'a> {
                 }
             },
             "TypelessData" => {
+                let start = self.reader.pos;
                 let size = self.reader.read_i32();
-                if size >= 0 && (self.reader.pos + (size.max(0) as usize)) <= self.obj_end {
+                if size >= 0 && (size as usize) <= self.obj_end.saturating_sub(self.reader.pos) {
                     let bytes = if size > 0 {
                         self.reader.read_bytes(size as usize)
                     } else {
@@ -115,7 +116,7 @@ impl<'a> TypeTreeReader<'a> {
                     *index = self.get_node_end(nodes, *index) - 1;
                     UnityValue::Bytes(bytes)
                 } else {
-                    self.reader.pos -= 4;
+                    self.reader.pos = start;
                     self.read_class(nodes, index)
                 }
             },

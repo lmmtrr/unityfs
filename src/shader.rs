@@ -29,7 +29,7 @@ pub fn platform_names(value: &UnityValue) -> Vec<&'static str> {
 pub fn shader_text(value: &UnityValue, version: &UnityVersion) -> Option<String> {
     let script = bytes(value.get("m_Script")).filter(|b| !b.is_empty()).map(|b| String::from_utf8_lossy(&b).into_owned());
     if let Some(blob) = bytes(value.get("m_SubProgramBlob")).filter(|b| !b.is_empty()) {
-        let size = num(value.get("decompressedSize")) as usize;
+        let size = usize::try_from(num(value.get("decompressedSize"))).ok()?;
         let data = decompress(&blob, size)?;
         let programs = Programs::read(vec![data], version);
         let text = script.unwrap_or_default();
@@ -188,10 +188,15 @@ pub fn has_flat_alpha(value: &UnityValue) -> bool {
 }
 
 fn decompress(data: &[u8], size: usize) -> Option<Vec<u8>> {
+    if size > 256 * 1024 * 1024 || crate::pressure::allow(size as u64).is_err() {
+        return None;
+    }
     if data.len() == size {
         return Some(data.to_vec());
     }
-    let mut out = vec![0u8; size];
+    let mut out = Vec::new();
+    out.try_reserve_exact(size).ok()?;
+    out.resize(size, 0);
     let n = lz4_flex::decompress_into(data, &mut out).ok()?;
     out.truncate(n);
     Some(out)

@@ -38,7 +38,22 @@ fn single(c: &[u8]) -> f32 {
 
 fn decode(width: usize, height: usize, format: i32, data: &[u8]) -> Option<Vec<f32>> {
     let count = width.checked_mul(height)?;
-    let mut out = vec![0f32; count.checked_mul(4)?];
+    let out_len = count.checked_mul(4)?;
+    let need = match format {
+        15 => count.checked_mul(2)?,
+        16 => count.checked_mul(4)?,
+        17 => count.checked_mul(8)?,
+        18 => count.checked_mul(4)?,
+        19 => count.checked_mul(8)?,
+        20 => count.checked_mul(16)?,
+        _ => 0,
+    };
+    if need > 0 && data.len() < need {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_len).ok()?;
+    out.resize(out_len, 0.0);
     match format {
         15..=20 => {
             let (channels, size) = match format {

@@ -80,14 +80,17 @@ define_unity_class!(PackedBitVector {
 impl PackedBitVector {
     pub fn unpack_ints(&self, start: usize, count: usize) -> Vec<u32> {
         let bit_size = self.m_BitSize as usize;
-        if bit_size == 0 {
+        if bit_size == 0 || bit_size > 32 {
             return vec![0; count];
         }
         let data = &self.m_Data.0;
-        let mut bit_pos = bit_size * start;
+        let Some(mut bit_pos) = bit_size.checked_mul(start) else {
+            return Vec::new();
+        };
         let mut index_pos = bit_pos / 8;
         bit_pos %= 8;
-        let mut result = Vec::with_capacity(count);
+        let max_items = data.len().saturating_mul(8).saturating_sub(bit_pos) / bit_size;
+        let mut result = Vec::with_capacity(count.min(max_items.saturating_add(1)));
         for _ in 0..count {
             let mut bits = 0;
             let mut value: u64 = 0;
@@ -114,7 +117,7 @@ impl PackedBitVector {
         let bit_size = self.m_BitSize as usize;
         let start_val = self.m_Start.unwrap_or(0.0);
         let range_val = self.m_Range.unwrap_or(1.0);
-        if bit_size == 0 {
+        if bit_size == 0 || bit_size > 32 {
             return vec![start_val; count];
         }
         let quantized_ints = self.unpack_ints(start, count);
@@ -517,7 +520,12 @@ impl Mesh {
         let stride = self.get_stream_stride(ch.stream);
         let stream_offset = self.get_stream_offset(ch.stream);
         let count = self.m_VertexData.m_VertexCount as usize;
-        let mut out = Vec::with_capacity(count * dim);
+        let max_count = if stride > 0 {
+            data.len().saturating_sub(stream_offset) / stride + 1
+        } else {
+            1
+        };
+        let mut out = Vec::with_capacity(count.min(max_count).saturating_mul(dim));
         for i in 0..count {
             let base = stream_offset + i * stride + ch.offset as usize;
             for c in 0..dim {

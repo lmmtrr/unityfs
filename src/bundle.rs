@@ -147,10 +147,7 @@ impl BundleFile {
             reader.pos
         };
         let header_end = reader.pos;
-        let info_end = info_pos + compressed_size as usize;
-        if info_end > source.len() {
-            return Err("Truncated bundle: blocks info out of range".to_string());
-        }
+        let info_end = info_pos.checked_add(compressed_size as usize).filter(|&e| e <= source.len()).ok_or("Truncated bundle: blocks info out of range")?;
         let blocks_info_data = &source[info_pos..info_end];
         let need_padding = !is_old_dataflags && (flags & 0x200 != 0);
         let mut data_start = if info_at_end { header_end } else { info_end };
@@ -215,7 +212,10 @@ impl BundleFile {
         let end = header_size.checked_add(compressed_size).filter(|&e| e <= source.len()).ok_or("Truncated bundle: data out of range")?;
         let (data, start): (ByteSource, usize) = if compressed {
             let mut out = Vec::new();
-            lzma_rs::lzma_decompress(&mut &source[header_size..end], &mut out).map_err(|e| format!("LZMA: {}", e))?;
+            let limit = crate::pressure::room().min(256 * 1024 * 1024) as u64;
+            let mut limited = std::io::Cursor::new(&source[header_size..end]);
+            let mut capped = LimitedVec { buf: &mut out, limit };
+            lzma_rs::lzma_decompress(&mut limited, &mut capped).map_err(|e| format!("LZMA: {}", e))?;
             (out.into(), 0)
         } else {
             (source.clone(), header_size)
@@ -375,6 +375,24 @@ pub fn decompress_block(data: &[u8], flags: u16, uncompressed_size: usize) -> Re
                 .map_err(|e| format!("LZ4: {} (compressed={}, uncompressed={})", e, data.len(), uncompressed_size))
         }
         c => Err(format!("unsupported compression type {}", c)),
+    }
+}
+
+struct LimitedVec<'a> {
+    buf: &'a mut Vec<u8>,
+    limit: u64,
+}
+
+impl std::io::Write for LimitedVec<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if (self.buf.len() as u64).saturating_add(data.len() as u64) > self.limit {
+            return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "decompressed size limit exceeded"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 

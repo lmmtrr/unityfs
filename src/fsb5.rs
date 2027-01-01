@@ -78,7 +78,7 @@ fn parse(d: &[u8]) -> Option<Stream<'_>> {
             1 => stream.channels = *d.get(body)? as u16,
             2 => stream.rate = u32_at(d, body)?,
             11 => stream.vorbis_crc = u32_at(d, body),
-            14 => stream.channels *= u32_at(d, body)? as u16,
+            14 => stream.channels = stream.channels.checked_mul(u16::try_from(u32_at(d, body)?).ok()?)?,
             _ => {}
         }
         pos = body + size;
@@ -94,7 +94,7 @@ fn parse(d: &[u8]) -> Option<Stream<'_>> {
 }
 
 fn wav(format: u16, channels: u16, rate: u32, bits: u16, pcm: &[u8]) -> Vec<u8> {
-    let align = channels * bits / 8;
+    let align = (u32::from(channels) * u32::from(bits) / 8).min(u16::MAX as u32) as u16;
     let mut out = Vec::with_capacity(44 + pcm.len());
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());

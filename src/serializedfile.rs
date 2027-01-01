@@ -182,7 +182,7 @@ impl SerializedFile {
             }
         }
         let externals_count = Self::read_count(reader);
-        let mut externals = Vec::with_capacity(externals_count);
+        let mut externals = Vec::new();
         for _ in 0..externals_count {
             let mut guid = [0u8; 16];
             let mut type_ = 0;
@@ -205,7 +205,6 @@ impl SerializedFile {
         let mut ref_types = Vec::new();
         if version >= 20 {
             let ref_type_count = Self::read_count(reader);
-            ref_types = Vec::with_capacity(ref_type_count);
             for _ in 0..ref_type_count {
                 let (typ, ref_info) = Self::read_type(reader, version, enable_type_tree, true);
                 if let Some((class_name, namespace, assembly_name)) = ref_info {
@@ -423,6 +422,9 @@ impl SerializedFile {
             raw_nodes.push(Self::read_type_tree_node(reader, version));
         }
         reader.pos = base_pos;
+        if string_buffer_size < 0 {
+            return Vec::new();
+        }
         let string_buffer = reader.read_bytes(string_buffer_size as usize);
         raw_nodes.into_iter().map(|raw| {
             TypeTreeNode {

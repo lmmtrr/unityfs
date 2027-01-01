@@ -94,7 +94,13 @@ impl ObjectTable {
         reader.read_i32();
         let has_type_tree = reader.read_u8() != 0;
         let type_count = reader.read_i32();
+        if type_count < 0 {
+            return Err("invalid type count".to_string());
+        }
         for _ in 0..type_count {
+            if reader.pos >= metadata_end {
+                break;
+            }
             SerializedFile::read_type(&mut reader, file.version, has_type_tree, false);
         }
         let start = reader.pos;
