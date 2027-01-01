@@ -197,7 +197,7 @@ fn decompress(data: &[u8], size: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     out.try_reserve_exact(size).ok()?;
     out.resize(size, 0);
-    let n = lz4_flex::decompress_into(data, &mut out).ok()?;
+    let n = lz4_flex::block::decompress_into(data, &mut out).ok()?;
     out.truncate(n);
     Some(out)
 }
@@ -849,8 +849,8 @@ mod tests {
         table.extend_from_slice(&0u32.to_le_bytes());
         table.extend_from_slice(&(program.len() as u32).to_le_bytes());
         table.extend_from_slice(&1u32.to_le_bytes());
-        let seg0 = lz4_flex::compress(&table);
-        let seg1 = lz4_flex::compress(&program);
+        let seg0 = lz4_flex::block::compress(&table);
+        let seg1 = lz4_flex::block::compress(&program);
         let mut blob = seg0.clone();
         blob.extend_from_slice(&seg1);
         let state = map(vec![

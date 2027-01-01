@@ -300,7 +300,7 @@ impl BundleFile {
         check_lz4_size(raw, b.uncompressed_size as usize).map_err(|e| format!("block {}: {}", index, e))?;
         let at = out.len();
         out.resize(at + b.uncompressed_size as usize, 0);
-        match lz4_flex::decompress_into(raw, &mut out[at..]) {
+        match lz4_flex::block::decompress_into(raw, &mut out[at..]) {
             Ok(n) if n == b.uncompressed_size as usize => Ok(true),
             Ok(n) => Err(format!("block {}: LZ4: {} bytes, expected {}", index, n, b.uncompressed_size)),
             Err(e) => Err(format!("block {}: LZ4: {} (compressed={}, uncompressed={})", index, e, raw.len(), b.uncompressed_size)),
@@ -371,7 +371,7 @@ pub fn decompress_block(data: &[u8], flags: u16, uncompressed_size: usize) -> Re
         1 => decompress_lzma(data, uncompressed_size),
         2 | 3 => {
             check_lz4_size(data, uncompressed_size)?;
-            lz4_flex::decompress(data, uncompressed_size)
+            lz4_flex::block::decompress(data, uncompressed_size)
                 .map_err(|e| format!("LZ4: {} (compressed={}, uncompressed={})", e, data.len(), uncompressed_size))
         }
         c => Err(format!("unsupported compression type {}", c)),
@@ -417,7 +417,7 @@ pub(crate) mod tests {
 
     pub(crate) fn bundle_of(nodes: &[(&str, &[u8])], flags: u16) -> BundleFile {
         let plain: Vec<u8> = nodes.iter().flat_map(|(_, data)| data.iter().copied()).collect();
-        let packed = lz4_flex::compress(&plain);
+        let packed = lz4_flex::block::compress(&plain);
         let mut made = bundle(&[(plain.len() as u32, flags, &packed)], plain.len() as u64);
         let mut offset = 0;
         made.nodes = nodes
@@ -461,7 +461,7 @@ pub(crate) mod tests {
     #[test]
     fn reads_stored_and_lz4_blocks() {
         let plain = vec![7; 100_000];
-        let packed = lz4_flex::compress(&plain);
+        let packed = lz4_flex::block::compress(&plain);
         let bundle = bundle(&[(3, 0, b"abc"), (plain.len() as u32, 3, &packed)], 3 + plain.len() as u64);
         let expected = [b"abc".as_slice(), &plain].concat();
         assert_eq!(bundle.read_node(0).unwrap(), expected);
