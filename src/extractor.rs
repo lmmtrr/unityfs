@@ -9,14 +9,6 @@ use crate::classes::TryFromUnityValue;
 
 const XBOX360_PLATFORM: i32 = 11;
 
-pub(crate) const SWITCH_PLATFORM: i32 = 38;
-
-const SWITCH_GOB_WIDTH: usize = 4;
-
-const SWITCH_GOB_HEIGHT: usize = 8;
-
-const SWITCH_TEXEL_SIZE: usize = 16;
-
 const EAC_MODIFIERS: [[i32; 8]; 16] = [
     [-3, -6, -9, -15, 2, 5, 8, 14],
     [-3, -7, -10, -13, 2, 6, 9, 12],
@@ -200,13 +192,9 @@ pub(crate) fn minimum_input_size(format: i32, width: usize, height: usize) -> Op
     })
 }
 
-fn decode_texture(width: usize, height: usize, format: i32, image_data: &[u8], version: &crate::unity_version::UnityVersion, flip_y: bool) -> Option<Vec<u8>> {
-    width.checked_mul(height)?;
-    if image_data.len() < minimum_input_size(format, width, height)? {
-        return None;
-    }
-    let (block_w, block_h) = match format {
-        10 | 11 | 12 | 24 | 25 | 26 | 27 | 34 | 35 | 36 | 41 | 42 | 43 | 44 | 45 | 46 | 47 => (4, 4),
+pub(crate) fn block_dimensions(format: i32) -> (usize, usize) {
+    match format {
+        10 | 11 | 12 | 24 | 25 | 26 | 27 | 34 | 35 | 36 | 41 | 42 | 43 | 44 | 45 | 46 | 47 | 60 | 61 => (4, 4),
         30 | 31 => (8, 4),
         32 | 33 => (4, 4),
         48 | 54 | 66 => (4, 4),
@@ -216,7 +204,15 @@ fn decode_texture(width: usize, height: usize, format: i32, image_data: &[u8], v
         52 | 58 | 70 => (10, 10),
         53 | 59 | 71 => (12, 12),
         _ => (1, 1),
-    };
+    }
+}
+
+fn decode_texture(width: usize, height: usize, format: i32, image_data: &[u8], version: &crate::unity_version::UnityVersion, flip_y: bool) -> Option<Vec<u8>> {
+    width.checked_mul(height)?;
+    if image_data.len() < minimum_input_size(format, width, height)? {
+        return None;
+    }
+    let (block_w, block_h) = block_dimensions(format);
     let aligned_w = ((width + block_w - 1) / block_w) * block_w;
     let aligned_h = ((height + block_h - 1) / block_h) * block_h;
     let aligned_size = aligned_w.saturating_mul(aligned_h);
@@ -556,60 +552,6 @@ fn decode_texture(width: usize, height: usize, format: i32, image_data: &[u8], v
     }
 }
 
-pub(crate) fn switch_gobs_per_block(platform: i32, value: &UnityValue) -> Option<usize> {
-    if platform != SWITCH_PLATFORM {
-        return None;
-    }
-    let blob: Vec<u8> = match value.get("m_PlatformBlob")? {
-        UnityValue::Bytes(bytes) => bytes.clone(),
-        UnityValue::Array(items) => items.iter().filter_map(|v| v.as_i64().map(|b| b as u8)).collect(),
-        _ => return None,
-    };
-    let shift = u32::from_le_bytes(blob.get(8..12)?.try_into().ok()?);
-    (1..=5).contains(&shift).then_some(1 << shift)
-}
-
-fn switch_block_size(format: i32) -> Option<(usize, usize)> {
-    Some(match format {
-        1 | 63 => (16, 1),
-        2 | 7 | 9 | 13 | 62 => (8, 1),
-        4 | 5 | 14 => (4, 1),
-        6 => (1, 1),
-        10 | 26 => (8, 4),
-        12 | 24 | 25 | 27 | 48 | 54 => (4, 4),
-        49 | 55 => (5, 5),
-        50 | 56 => (6, 6),
-        51 | 57 => (8, 8),
-        52 | 58 => (10, 10),
-        53 | 59 => (12, 12),
-        _ => return None,
-    })
-}
-
-fn switch_deswizzle(data: &[u8], width: usize, height: usize, block: (usize, usize), gobs_per_block: usize) -> Vec<u8> {
-    let block_count_x = width.div_ceil(block.0);
-    let block_count_y = height.div_ceil(block.1);
-    let mut out = vec![0; data.len()];
-    let mut texels = data.chunks_exact(SWITCH_TEXEL_SIZE);
-    for i in 0..block_count_y / SWITCH_GOB_HEIGHT / gobs_per_block {
-        for j in 0..block_count_x / SWITCH_GOB_WIDTH {
-            for k in 0..gobs_per_block {
-                let base_y = (i * gobs_per_block + k) * SWITCH_GOB_HEIGHT;
-                for v in 0..SWITCH_GOB_WIDTH * SWITCH_GOB_HEIGHT {
-                    let gob_x = ((v >> 3) & 0b10) | ((v >> 1) & 0b1);
-                    let gob_y = ((v >> 1) & 0b110) | (v & 0b1);
-                    let Some(texel) = texels.next() else { return out };
-                    let dst = ((base_y + gob_y) * block_count_x + j * SWITCH_GOB_WIDTH + gob_x) * SWITCH_TEXEL_SIZE;
-                    if let Some(slot) = out.get_mut(dst..dst + SWITCH_TEXEL_SIZE) {
-                        slot.copy_from_slice(texel);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
 pub fn decompress_unity_texture(value: &UnityValue, image_data: &[u8], version: &crate::unity_version::UnityVersion, platform: i32, flip_y: bool) -> Option<Vec<u8>> {
     let field = |key: &str| value.get(key).and_then(|v| v.as_i32()).unwrap_or(0);
     let (width, height) = (usize::try_from(field("m_Width")).ok()?, usize::try_from(field("m_Height")).ok()?);
@@ -621,26 +563,8 @@ pub fn decompress_unity_texture(value: &UnityValue, image_data: &[u8], version: 
     } else {
         image_data
     };
-    let Some(gobs_per_block) = switch_gobs_per_block(platform, value) else {
-        return decompress_texture(width, height, format, image_data, version, flip_y);
-    };
-    let format = match format {
-        3 => 4,
-        8 => 14,
-        other => other,
-    };
-    let block = switch_block_size(format)?;
-    let padded_width = width.div_ceil(block.0 * SWITCH_GOB_WIDTH) * block.0 * SWITCH_GOB_WIDTH;
-    let padded_height = height.div_ceil(block.1 * SWITCH_GOB_HEIGHT * gobs_per_block) * block.1 * SWITCH_GOB_HEIGHT * gobs_per_block;
-    let deswizzled = switch_deswizzle(image_data, padded_width, padded_height, block, gobs_per_block);
-    let pixels = decompress_texture(padded_width, padded_height, format, &deswizzled, version, false)?;
-    let mut out = Vec::with_capacity(width * height * 4);
-    for row in 0..height {
-        let y = if flip_y { height - 1 - row } else { row };
-        let start = y * padded_width * 4;
-        out.extend_from_slice(&pixels[start..start + width * 4]);
-    }
-    Some(out)
+    let (format, image_data) = crate::swizzle::linear_texture(value, image_data, platform, format, width, height)?;
+    decompress_texture(width, height, format, &image_data, version, flip_y)
 }
 
 pub fn sanitized_base_name(name: &str) -> String {

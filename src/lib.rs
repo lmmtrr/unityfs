@@ -16,6 +16,7 @@ pub mod assets;
 pub mod extractor;
 pub mod export;
 mod export_common;
+mod swizzle;
 mod cubism_clip;
 pub mod metadata;
 pub mod spine_variant;

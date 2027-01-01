@@ -16,10 +16,11 @@ pub fn decode_hdr_texture(value: &UnityValue, image_data: &[u8], platform: i32, 
     let field = |key: &str| value.get(key).and_then(UnityValue::as_i32).unwrap_or(0);
     let (width, height) = (usize::try_from(field("m_Width")).ok()?, usize::try_from(field("m_Height")).ok()?);
     let format = field("m_TextureFormat");
-    if width == 0 || height == 0 || !is_hdr_format(format) || crate::extractor::switch_gobs_per_block(platform, value).is_some() {
+    if width == 0 || height == 0 || !is_hdr_format(format) {
         return None;
     }
-    let rgba = std::panic::catch_unwind(|| decode(width, height, format, image_data)).ok().flatten()?;
+    let (format, image_data) = crate::swizzle::linear_texture(value, image_data, platform, format, width, height)?;
+    let rgba = std::panic::catch_unwind(|| decode(width, height, format, &image_data)).ok().flatten()?;
     if !flip_y {
         return Some((width, height, rgba));
     }

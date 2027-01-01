@@ -1,5 +1,6 @@
 use crate::assets::AssetManager;
-use crate::extractor::{decompress_unity_texture, minimum_input_size, SWITCH_PLATFORM};
+use crate::extractor::{decompress_unity_texture, minimum_input_size};
+use crate::swizzle::SWITCH_PLATFORM;
 use crate::unity_version::UnityVersion;
 use crate::value::UnityValue;
 use std::collections::BTreeMap;
